@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebTransport test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; }
+    #status { font-size: 2rem; font-weight: 600; }
+    .ok { color: #1a7f37; }
+    .fail { color: #cf222e; }
+    #detail { color: #555; font-family: ui-monospace, monospace; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div id="status">Connecting…</div>
+  <div id="detail"></div>
+  <script>
+    // Override with ?relay=localhost:4443
+    const relay = new URLSearchParams(location.search).get("relay") || "localhost:4443";
+    const statusEl = document.getElementById("status");
+    const detailEl = document.getElementById("detail");
+
+    function show(ok, detail) {
+      statusEl.textContent = ok ? "Connected" : "Connection Failed";
+      statusEl.className = ok ? "ok" : "fail";
+      detailEl.textContent = detail;
+    }
+
+    (async () => {
+      let hashB64 = "";
+      try {
+        const res = await fetch(`http://${relay}/certificate.sha256`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`hash fetch: HTTP ${res.status}`);
+        hashB64 = (await res.text()).trim();
+        const hash = Uint8Array.from(atob(hashB64), c => c.charCodeAt(0));
+
+        const wt = new WebTransport(`https://${relay}/moq`, {
+          serverCertificateHashes: [{ algorithm: "sha-256", value: hash }],
+        });
+        await wt.ready;
+        show(true, `https://${relay}/moq\ncert sha-256: ${hashB64}`);
+        wt.closed.catch(() => {});
+        wt.close({ closeCode: 0, reason: "test done" });
+      } catch (err) {
+        show(false, `${err && err.message ? err.message : err}\ncert sha-256: ${hashB64 || "(not fetched)"}`);
+      }
+    })();
+  </script>
+</body>
+</html>
