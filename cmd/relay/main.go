@@ -20,6 +20,7 @@ import (
 	"github.com/quic-go/webtransport-go"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/devcert"
+	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 )
 
 const (
@@ -120,10 +121,8 @@ func run() error {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		log.Printf("webtransport session from %s", r.RemoteAddr)
-		// No MOQT yet: hold the session open until the client closes it.
-		<-sess.Context().Done()
-		log.Printf("webtransport session from %s closed", r.RemoteAddr)
+		session := &moqtransport.Session{}
+		session.Start(ctx, moqtransport.NewWebTransportConnection(sess))
 	})
 
 	// Bind TCP before serving anything so "port in use" fails startup directly.
@@ -151,6 +150,7 @@ func run() error {
 			}
 			break // signal, HTTP failure or accept failure: shut down below
 		}
+
 		switch conn.ConnectionState().TLS.NegotiatedProtocol {
 		case http3.NextProtoH3:
 			wg.Go(func() {
@@ -159,7 +159,10 @@ func run() error {
 				}
 			})
 		case Moqt23ALPN:
-			wg.Go(func() { serveNative(ctx, conn) })
+			wg.Go(func() {
+				session := &moqtransport.Session{}
+				session.Start(ctx, moqtransport.NewQuicConnection(conn))
+			})
 		default:
 			_ = conn.CloseWithError(0x0, "unsupported ALPN")
 		}
@@ -181,18 +184,4 @@ func run() error {
 		return cause
 	}
 	return nil
-}
-
-func serveNative(ctx context.Context, conn *quic.Conn) {
-	remote := conn.RemoteAddr()
-	log.Printf("native quic session from %s", remote)
-
-	// No MOQT yet: hold the session open until the client closes it or the relay shuts down.
-	select {
-	case <-conn.Context().Done():
-		log.Printf("native quic session from %s closed: %v", remote, context.Cause(conn.Context()))
-	case <-ctx.Done():
-		_ = conn.CloseWithError(0x0, "relay shutting down") // MOQT NO_ERROR
-		log.Printf("native quic session from %s closed by shutdown", remote)
-	}
 }
