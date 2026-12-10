@@ -3,6 +3,7 @@ package moqtransport
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 
 	"github.com/quic-go/webtransport-go"
@@ -44,6 +45,10 @@ func (s *webtransportSendStream) Write(b []byte) (int, error) {
 	return s.stream.Write(b)
 }
 
+func (s *webtransportSendStream) Close() error {
+	return s.stream.Close()
+}
+
 func (s *webtransportSendStream) Reset(code uint32) {
 	s.stream.CancelWrite(webtransport.StreamErrorCode(code))
 }
@@ -68,11 +73,11 @@ func (rs *webtransportReceiveStream) StreamID() uint64 {
 	return uint64(rs.stream.StreamID())
 }
 
-type webtransportConn struct {
+type webtransportSession struct {
 	session *webtransport.Session
 }
 
-func (c *webtransportConn) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
+func (c *webtransportSession) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
 	rs, err := c.session.AcceptUniStream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed accepting uni stream %w", err)
@@ -80,7 +85,7 @@ func (c *webtransportConn) AcceptUniStream(ctx context.Context) (ReceiveStream, 
 	return &webtransportReceiveStream{stream: rs}, nil
 }
 
-func (c *webtransportConn) AcceptBidiStream(ctx context.Context) (Stream, error) {
+func (c *webtransportSession) AcceptBidiStream(ctx context.Context) (Stream, error) {
 	s, err := c.session.AcceptStream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed accepting bidi stream %w", err)
@@ -88,7 +93,7 @@ func (c *webtransportConn) AcceptBidiStream(ctx context.Context) (Stream, error)
 	return &webtransportStream{stream: s}, nil
 }
 
-func (c *webtransportConn) OpenStream() (Stream, error) {
+func (c *webtransportSession) OpenStream() (Stream, error) {
 	s, err := c.session.OpenStream()
 	if err != nil {
 		return nil, fmt.Errorf("failed opening stream %w", err)
@@ -96,7 +101,7 @@ func (c *webtransportConn) OpenStream() (Stream, error) {
 	return &webtransportStream{stream: s}, nil
 }
 
-func (c *webtransportConn) OpenStreamSync(ctx context.Context) (Stream, error) {
+func (c *webtransportSession) OpenStreamSync(ctx context.Context) (Stream, error) {
 	s, err := c.session.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed opening stream %w", err)
@@ -104,7 +109,7 @@ func (c *webtransportConn) OpenStreamSync(ctx context.Context) (Stream, error) {
 	return &webtransportStream{stream: s}, nil
 }
 
-func (c *webtransportConn) OpenUniStream() (SendStream, error) {
+func (c *webtransportSession) OpenUniStream() (SendStream, error) {
 	s, err := c.session.OpenUniStream()
 	if err != nil {
 		return nil, fmt.Errorf("failed opening uni stream %w", err)
@@ -112,7 +117,7 @@ func (c *webtransportConn) OpenUniStream() (SendStream, error) {
 	return &webtransportSendStream{stream: s}, nil
 }
 
-func (c *webtransportConn) OpenUniStreamSync(ctx context.Context) (SendStream, error) {
+func (c *webtransportSession) OpenUniStreamSync(ctx context.Context) (SendStream, error) {
 	s, err := c.session.OpenUniStreamSync(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed opening uni stream %w", err)
@@ -120,27 +125,30 @@ func (c *webtransportConn) OpenUniStreamSync(ctx context.Context) (SendStream, e
 	return &webtransportSendStream{stream: s}, nil
 }
 
-func (c *webtransportConn) SendDatagram(b []byte) error {
+func (c *webtransportSession) SendDatagram(b []byte) error {
 	return c.session.SendDatagram(b)
 }
-func (c *webtransportConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+func (c *webtransportSession) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return c.session.ReceiveDatagram(ctx)
 }
 
-func (c *webtransportConn) NegotiatedALPN() string {
+func (c *webtransportSession) NegotiatedALPN() string {
 	return c.session.SessionState().ApplicationProtocol
 }
 
-func (c *webtransportConn) Context() context.Context {
+func (c *webtransportSession) Context() context.Context {
 	return c.session.Context()
 }
-func (c *webtransportConn) RemoteAddr() net.Addr {
+func (c *webtransportSession) RemoteAddr() net.Addr {
 	return c.session.RemoteAddr()
 }
-func (c *webtransportConn) CloseWithError(errCode uint64, desc string) error {
-	return c.session.CloseWithError(webtransport.SessionErrorCode(errCode), desc)
+func (c *webtransportSession) CloseWithError(code uint64, reason string) error {
+	if code > math.MaxUint32 { // webtransport.SessionErrorCode is uint32
+		return &CodeRangeError{Code: code, Max: math.MaxUint32}
+	}
+	return c.session.CloseWithError(webtransport.SessionErrorCode(code), reason)
 }
 
-func NewWebTransportConnection(sess *webtransport.Session) Connection {
-	return &webtransportConn{session: sess}
+func NewWebTransportSession(sess *webtransport.Session) Session {
+	return &webtransportSession{session: sess}
 }

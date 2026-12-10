@@ -44,6 +44,10 @@ func (s *quicSendStream) Write(b []byte) (int, error) {
 	return s.stream.Write(b)
 }
 
+func (s *quicSendStream) Close() error {
+	return s.stream.Close()
+}
+
 func (s *quicSendStream) Reset(code uint32) {
 	s.stream.CancelWrite(quic.StreamErrorCode(code))
 }
@@ -68,11 +72,11 @@ func (rs *quicReceiveStream) StreamID() uint64 {
 	return uint64(rs.stream.StreamID())
 }
 
-type quicConnection struct {
+type quicSession struct {
 	conn *quic.Conn
 }
 
-func (c *quicConnection) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
+func (c *quicSession) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
 	rs, err := c.conn.AcceptUniStream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed accepting uni stream %w", err)
@@ -80,7 +84,7 @@ func (c *quicConnection) AcceptUniStream(ctx context.Context) (ReceiveStream, er
 	return &quicReceiveStream{stream: rs}, nil
 }
 
-func (c *quicConnection) AcceptBidiStream(ctx context.Context) (Stream, error) {
+func (c *quicSession) AcceptBidiStream(ctx context.Context) (Stream, error) {
 	s, err := c.conn.AcceptStream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed accepting bidi stream %w", err)
@@ -88,7 +92,7 @@ func (c *quicConnection) AcceptBidiStream(ctx context.Context) (Stream, error) {
 	return &quicStream{stream: s}, nil
 }
 
-func (c *quicConnection) OpenStream() (Stream, error) {
+func (c *quicSession) OpenStream() (Stream, error) {
 	s, err := c.conn.OpenStream()
 	if err != nil {
 		return nil, fmt.Errorf("failed opening stream %w", err)
@@ -96,7 +100,7 @@ func (c *quicConnection) OpenStream() (Stream, error) {
 	return &quicStream{stream: s}, nil
 }
 
-func (c *quicConnection) OpenStreamSync(ctx context.Context) (Stream, error) {
+func (c *quicSession) OpenStreamSync(ctx context.Context) (Stream, error) {
 	s, err := c.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed opening stream %w", err)
@@ -104,7 +108,7 @@ func (c *quicConnection) OpenStreamSync(ctx context.Context) (Stream, error) {
 	return &quicStream{stream: s}, nil
 }
 
-func (c *quicConnection) OpenUniStream() (SendStream, error) {
+func (c *quicSession) OpenUniStream() (SendStream, error) {
 	s, err := c.conn.OpenUniStream()
 	if err != nil {
 		return nil, fmt.Errorf("failed opening uni stream %w", err)
@@ -112,7 +116,7 @@ func (c *quicConnection) OpenUniStream() (SendStream, error) {
 	return &quicSendStream{stream: s}, nil
 }
 
-func (c *quicConnection) OpenUniStreamSync(ctx context.Context) (SendStream, error) {
+func (c *quicSession) OpenUniStreamSync(ctx context.Context) (SendStream, error) {
 	s, err := c.conn.OpenUniStreamSync(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed opening uni stream %w", err)
@@ -120,26 +124,33 @@ func (c *quicConnection) OpenUniStreamSync(ctx context.Context) (SendStream, err
 	return &quicSendStream{stream: s}, nil
 }
 
-func (c *quicConnection) SendDatagram(b []byte) error {
+func (c *quicSession) SendDatagram(b []byte) error {
 	return c.conn.SendDatagram(b)
 }
-func (c *quicConnection) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+func (c *quicSession) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return c.conn.ReceiveDatagram(ctx)
 }
 
-func (c *quicConnection) NegotiatedALPN() string {
+func (c *quicSession) NegotiatedALPN() string {
 	return c.conn.ConnectionState().TLS.NegotiatedProtocol
 }
-func (c *quicConnection) Context() context.Context {
+func (c *quicSession) Context() context.Context {
 	return c.conn.Context()
 }
-func (c *quicConnection) RemoteAddr() net.Addr {
+func (c *quicSession) RemoteAddr() net.Addr {
 	return c.conn.RemoteAddr()
 }
-func (c *quicConnection) CloseWithError(errCode uint64, desc string) error {
-	return c.conn.CloseWithError(quic.ApplicationErrorCode(errCode), desc)
+
+// maxVarint is the largest value a QUIC varint can encode (RFC 9000 §16).
+const maxVarint = 1<<62 - 1
+
+func (c *quicSession) CloseWithError(code uint64, reason string) error {
+	if code > maxVarint {
+		return &CodeRangeError{Code: code, Max: maxVarint}
+	}
+	return c.conn.CloseWithError(quic.ApplicationErrorCode(code), reason)
 }
 
-func NewQuicConnection(conn *quic.Conn) Connection {
-	return &quicConnection{conn: conn}
+func NewQUICSession(conn *quic.Conn) Session {
+	return &quicSession{conn: conn}
 }

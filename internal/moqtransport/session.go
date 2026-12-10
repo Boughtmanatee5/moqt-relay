@@ -3,55 +3,55 @@ package moqtransport
 import (
 	"context"
 	"fmt"
-	"log"
+	"io"
+	"net"
 )
 
-type Session struct {
-	// Session will hold for handlers for SUBSCRIBE, FETCH, TRACK, ETC
-	conn               Connection
-	ctx                context.Context
-	cancel             context.CancelCauseFunc
-	NegotiatedProtocol string
+// CodeRangeError is returned by CloseWithError when the transport cannot carry
+// the code. The session is NOT closed; the caller should close again with a
+// code that fits.
+type CodeRangeError struct {
+	Code uint64
+	Max  uint64
 }
 
-func (s *Session) Start(ctx context.Context, conn Connection) error {
-	ctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	remote := conn.RemoteAddr()
-
-	s.conn = conn
-	s.ctx = ctx
-	s.cancel = cancel
-
-	go func() {
-		select {
-		// parent ctx
-		case <-ctx.Done():
-			_ = conn.CloseWithError(0x0, "relay shutting down") // MOQT NO_ERROR
-			log.Printf("native quic session from %s closed by shutdown", remote)
-		// session ctx
-		case <-s.ctx.Done():
-			log.Printf("session context closed: %v", context.Cause(s.ctx))
-		// connection context
-		case <-conn.Context().Done():
-			log.Printf("native quic session from %s closed: %v", remote, context.Cause(conn.Context()))
-		}
-	}()
-
-	go s.AcceptUniStream(ctx)
-	go s.AcceptBidiStream(ctx)
-
-	return nil
+func (e *CodeRangeError) Error() string {
+	return fmt.Sprintf("close code %#x exceeds transport maximum %#x", e.Code, e.Max)
 }
 
-func (s *Session) CloseWithError(errorCode uint64, reason string) error {
-	s.cancel(fmt.Errorf(""))
-	return s.conn.CloseWithError(errorCode, reason)
+type ReceiveStream interface {
+	io.Reader
+	Stop(uint32)
+	StreamID() uint64
 }
 
-func (s *Session) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
-	return s.conn.AcceptUniStream(ctx)
+type SendStream interface {
+	io.Writer
+	io.Closer // FIN: clean end of the send side
+	Reset(uint32)
+	StreamID() uint64
 }
 
-func (s *Session) AcceptBidiStream(ctx context.Context) (Stream, error) {
-	return s.conn.AcceptBidiStream(ctx)
+type Stream interface {
+	ReceiveStream
+	SendStream
+}
+
+type Session interface {
+	AcceptUniStream(context.Context) (ReceiveStream, error)
+	AcceptBidiStream(context.Context) (Stream, error)
+	OpenStream() (Stream, error)
+	OpenStreamSync(context.Context) (Stream, error)
+	OpenUniStream() (SendStream, error)
+	OpenUniStreamSync(context.Context) (SendStream, error)
+	SendDatagram([]byte) error
+	ReceiveDatagram(context.Context) ([]byte, error)
+
+	NegotiatedALPN() string
+	Context() context.Context
+	RemoteAddr() net.Addr
+	// CloseWithError closes the session with an application error code.
+	// If the transport cannot represent code, it returns *CodeRangeError and
+	// does not close.
+	CloseWithError(code uint64, reason string) error
 }

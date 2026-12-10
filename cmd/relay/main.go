@@ -21,10 +21,15 @@ import (
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/devcert"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
+	"github.com/Boughtmanatee5/moqt-relay/internal/session"
 )
 
 const (
 	Moqt23ALPN = "moqt-23"
+
+	// shutdownTimeout bounds the whole graceful shutdown: HTTP drain plus
+	// waiting for session handlers.
+	shutdownTimeout = 5 * time.Second
 )
 
 func main() {
@@ -112,17 +117,42 @@ func run() error {
 	wtMux := http.NewServeMux()
 	h3.Handler = wtMux
 
-	wt := &webtransport.Server{H3: h3}
+	wt := &webtransport.Server{
+		H3: h3,
+		// Negotiated via WT-Available-Protocols; read back with NegotiatedALPN().
+		ApplicationProtocols: []string{Moqt23ALPN},
+	}
+
+	// Tracks every MOQT session (native and WebTransport) and the WebTransport
+	// connection servers, so shutdown can wait for them.
+	var wg sync.WaitGroup
 
 	wtMux.HandleFunc("/moq", func(w http.ResponseWriter, r *http.Request) {
+		if ctx.Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable) // no new sessions during shutdown
+			return
+		}
 		sess, err := wt.Upgrade(w, r)
 		if err != nil {
 			log.Printf("webtransport upgrade failed: %v", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		session := &moqtransport.Session{}
-		session.Start(ctx, moqtransport.NewWebTransportConnection(sess))
+		// Block for the life of the session, tracked like native sessions.
+		//
+		// This Add can run concurrently with wg.Wait during shutdown. WaitGroup
+		// only forbids that when the counter is zero, and here it is not: this
+		// handler runs on a connection whose wt.ServeQUICConn goroutine is itself
+		// in wg. It would need that connection to end between Upgrade and Add,
+		// with no other live sessions. If it did, Wait could return early (the
+		// session is already closed via ctx) or panic with "WaitGroup misuse".
+		// TODO: replace with a mutex-guarded tracker when reworking shutdown.
+		wg.Add(1)
+		defer wg.Done()
+		ms := session.New(ctx, moqtransport.NewWebTransportSession(sess))
+		if err := ms.Run(); err != nil {
+			log.Printf("session %s: %v", r.RemoteAddr, err)
+		}
 	})
 
 	// Bind TCP before serving anything so "port in use" fails startup directly.
@@ -139,7 +169,6 @@ func run() error {
 		}
 	}()
 
-	var wg sync.WaitGroup
 	log.Printf("quic listening on udp %s (h3 -> /moq, %s -> native)", udpConn.LocalAddr(), Moqt23ALPN)
 
 	for {
@@ -160,8 +189,10 @@ func run() error {
 			})
 		case Moqt23ALPN:
 			wg.Go(func() {
-				session := &moqtransport.Session{}
-				session.Start(ctx, moqtransport.NewQuicConnection(conn))
+				ms := session.New(ctx, moqtransport.NewQUICSession(conn))
+				if err := ms.Run(); err != nil {
+					log.Printf("session %s: %v", conn.RemoteAddr(), err)
+				}
 			})
 		default:
 			_ = conn.CloseWithError(0x0, "unsupported ALPN")
@@ -171,17 +202,35 @@ func run() error {
 	log.Println("shutting down")
 	stop() // a second Ctrl-C now kills the process
 
-	shutdownCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, done := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer done()
-	_ = httpSrv.Shutdown(shutdownCtx) // 1. stop serving the cert hash and pages
-	_ = wt.Close()                    // 2. close WebTransport sessions and their QUIC conns
-	wg.Wait()                         // 3. native sessions exit on ctx.Done()
-	_ = listener.Close()              // 4. QUIC listener
-	_ = udpConn.Close()               // 5. socket last, so CONNECTION_CLOSE frames are sent
+	_ = httpSrv.Shutdown(shutdownCtx)   // 1. stop serving the cert hash and pages
+	_ = wt.Close()                      // 2. close WebTransport sessions and their QUIC conns
+	if !waitTimeout(shutdownCtx, &wg) { // 3. sessions closed via ctx; wait for their handlers
+		log.Printf("shutdown: sessions still running after %s, closing socket anyway", shutdownTimeout)
+	}
+	_ = listener.Close() // 4. QUIC listener
+	_ = udpConn.Close()  // 5. socket last, so CONNECTION_CLOSE frames are sent
 
 	// nil for a signal, otherwise the failure that triggered shutdown.
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
 		return cause
 	}
 	return nil
+}
+
+// waitTimeout waits for wg until ctx is done. It reports whether wg finished.
+// On timeout the waiting goroutine is left behind; the process is exiting.
+func waitTimeout(ctx context.Context, wg *sync.WaitGroup) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

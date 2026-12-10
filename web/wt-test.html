@@ -20,11 +20,45 @@
     const relay = new URLSearchParams(location.search).get("relay") || "localhost:4443";
     const statusEl = document.getElementById("status");
     const detailEl = document.getElementById("detail");
+    const lines = [];
 
-    function show(ok, detail) {
-      statusEl.textContent = ok ? "Connected" : "Connection Failed";
+    function log(line) {
+      lines.push(line);
+      detailEl.textContent = lines.join("\n");
+    }
+
+    function setStatus(ok, text) {
+      statusEl.textContent = text;
       statusEl.className = ok ? "ok" : "fail";
-      detailEl.textContent = detail;
+    }
+
+    function withTimeout(promise, ms, what) {
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: timed out after ${ms} ms`)), ms)),
+      ]);
+    }
+
+    // Opens a bidi stream, sends msg, closes the send side (FIN),
+    // and reads until the relay's FIN. The relay echoes the bytes back.
+    async function bidiEcho(wt, msg) {
+      const stream = await wt.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      await writer.write(new TextEncoder().encode(msg));
+      await writer.close();
+
+      const reader = stream.readable.getReader();
+      const chunks = [];
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      const total = chunks.reduce((n, c) => n + c.length, 0);
+      const buf = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { buf.set(c, off); off += c.length; }
+      return new TextDecoder().decode(buf);
     }
 
     (async () => {
@@ -37,13 +71,28 @@
 
         const wt = new WebTransport(`https://${relay}/moq`, {
           serverCertificateHashes: [{ algorithm: "sha-256", value: hash }],
+          protocols: ["moqt-23"], // sent as WT-Available-Protocols
         });
-        await wt.ready;
-        show(true, `https://${relay}/moq\ncert sha-256: ${hashB64}`);
         wt.closed.catch(() => {});
+        await withTimeout(wt.ready, 5000, "connect");
+        setStatus(true, "Connected");
+        log(`https://${relay}/moq`);
+        log(`cert sha-256: ${hashB64}`);
+        log(`protocol: ${wt.protocol || "(none negotiated)"}`);
+        if (wt.protocol !== "moqt-23") throw new Error(`expected protocol moqt-23, got "${wt.protocol}"`);
+
+        const msg = `hello moqt ${new Date().toISOString()}`;
+        log(`sent:   ${msg}`);
+        const echo = await withTimeout(bidiEcho(wt, msg), 5000, "bidi echo");
+        log(`echoed: ${echo}`);
+        if (echo !== msg) throw new Error("echo mismatch");
+        setStatus(true, "Echo OK");
+
         wt.close({ closeCode: 0, reason: "test done" });
       } catch (err) {
-        show(false, `${err && err.message ? err.message : err}\ncert sha-256: ${hashB64 || "(not fetched)"}`);
+        setStatus(false, "Test Failed");
+        log(`error: ${err && err.message ? err.message : err}`);
+        if (!hashB64) log("cert sha-256: (not fetched)");
       }
     })();
   </script>
