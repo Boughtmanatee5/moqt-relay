@@ -27,9 +27,12 @@ import (
 const (
 	Moqt23ALPN = "moqt-23"
 
-	// shutdownTimeout bounds the whole graceful shutdown: HTTP drain plus
-	// waiting for session handlers.
-	shutdownTimeout = 5 * time.Second
+	// Implementation is sent to peers as MOQT_IMPLEMENTATION (T§9.1.5).
+	Implementation = "moqt-relay/dev"
+
+	// drainGrace is extra time after the drain timeout for sessions that
+	// drainLoop closes right at the timeout to finish closing.
+	drainGrace = 500 * time.Millisecond
 )
 
 func main() {
@@ -46,6 +49,9 @@ func run() error {
 	devCert := flag.Bool("dev-cert", false, "generate a short-lived in-memory P-256 certificate and serve its hash at /certificate.sha256")
 	certFile := flag.String("tls-cert", "", "TLS certificate file (PEM), used when -dev-cert is not set")
 	keyFile := flag.String("tls-key", "", "TLS private key file (PEM), used when -dev-cert is not set")
+	// Defaults fit Cloud Run, which sends SIGKILL 10 s after SIGTERM.
+	drainTimeout := flag.Duration("drain-timeout", 6*time.Second, "on shutdown, how long clients get to move after GOAWAY (also the Timeout sent in it)")
+	hardCloseTimeout := flag.Duration("hard-close-timeout", 2*time.Second, "on shutdown, how long to wait for sessions and servers after the drain before giving up")
 	flag.Parse()
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -104,6 +110,10 @@ func run() error {
 	}
 	defer udpConn.Close()
 
+	// Flow-control windows are quic-go's defaults (512 KiB initial per
+	// stream). The stream window must stay above MaxControlMessageSize plus
+	// 18 bytes so a complete control message always fits (T§15.5); see
+	// session.Config.MaxControlMessageSize.
 	listener, quicErr := quic.ListenEarly(udpConn, tlsConf, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
 	if quicErr != nil {
 		return fmt.Errorf("failed starting quic early listener: %w", quicErr)
@@ -123,12 +133,18 @@ func run() error {
 		ApplicationProtocols: []string{Moqt23ALPN},
 	}
 
-	// Tracks every MOQT session (native and WebTransport) and the WebTransport
-	// connection servers, so shutdown can wait for them.
-	var wg sync.WaitGroup
+	// Sessions get their own context, cancelled only after the drain: a
+	// signal sends GOAWAY first instead of closing them at once.
+	sessCtx, cancelSessions := context.WithCancel(context.Background())
+	defer cancelSessions()
+	tracker := newSessions() // every MOQT session, native and WebTransport
+	// The per-connection goroutines (WebTransport connection servers and
+	// native sessions). They're only started by the accept loop, which has
+	// stopped before conns is waited on.
+	var conns sync.WaitGroup
 
 	wtMux.HandleFunc("/moq", func(w http.ResponseWriter, r *http.Request) {
-		if ctx.Err() != nil {
+		if tracker.draining() {
 			w.WriteHeader(http.StatusServiceUnavailable) // no new sessions during shutdown
 			return
 		}
@@ -138,19 +154,11 @@ func run() error {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		// Block for the life of the session, tracked like native sessions.
-		//
-		// This Add can run concurrently with wg.Wait during shutdown. WaitGroup
-		// only forbids that when the counter is zero, and here it is not: this
-		// handler runs on a connection whose wt.ServeQUICConn goroutine is itself
-		// in wg. It would need that connection to end between Upgrade and Add,
-		// with no other live sessions. If it did, Wait could return early (the
-		// session is already closed via ctx) or panic with "WaitGroup misuse".
-		// TODO: replace with a mutex-guarded tracker when reworking shutdown.
-		wg.Add(1)
-		defer wg.Done()
-		ms := session.New(ctx, moqtransport.NewWebTransportSession(sess))
-		if err := ms.Run(); err != nil {
+		// Blocks for the life of the session.
+		ms := session.New(sessCtx, moqtransport.NewWebTransportSession(sess), session.Config{
+			Role: session.RoleServer, WebTransport: true, Implementation: Implementation,
+		})
+		if err := tracker.run(ms); err != nil {
 			log.Printf("session %s: %v", r.RemoteAddr, err)
 		}
 	})
@@ -182,15 +190,17 @@ func run() error {
 
 		switch conn.ConnectionState().TLS.NegotiatedProtocol {
 		case http3.NextProtoH3:
-			wg.Go(func() {
+			conns.Go(func() {
 				if err := wt.ServeQUICConn(conn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					log.Printf("webtransport conn %s: %v", conn.RemoteAddr(), err)
 				}
 			})
 		case Moqt23ALPN:
-			wg.Go(func() {
-				ms := session.New(ctx, moqtransport.NewQUICSession(conn))
-				if err := ms.Run(); err != nil {
+			conns.Go(func() {
+				ms := session.New(sessCtx, moqtransport.NewQUICSession(conn), session.Config{
+					Role: session.RoleServer, Implementation: Implementation,
+				})
+				if err := tracker.run(ms); err != nil {
 					log.Printf("session %s: %v", conn.RemoteAddr(), err)
 				}
 			})
@@ -199,18 +209,39 @@ func run() error {
 		}
 	}
 
-	log.Println("shutting down")
+	log.Printf("shutting down: GOAWAY to all sessions, draining for up to %s", *drainTimeout)
 	stop() // a second Ctrl-C now kills the process
 
-	shutdownCtx, done := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer done()
-	_ = httpSrv.Shutdown(shutdownCtx)   // 1. stop serving the cert hash and pages
-	_ = wt.Close()                      // 2. close WebTransport sessions and their QUIC conns
-	if !waitTimeout(shutdownCtx, &wg) { // 3. sessions closed via ctx; wait for their handlers
-		log.Printf("shutdown: sessions still running after %s, closing socket anyway", shutdownTimeout)
+	// 1. Ask every session to move (T§6.6.1). New sessions are refused from here.
+	//    An empty URI means "reconnect to the same URL": on Cloud Run that
+	//    reaches another instance.
+	tracker.goawayAll("", *drainTimeout)
+
+	// 2. Clients leave, or each session's drainLoop closes it at the timeout.
+	drainCtx, drainDone := context.WithTimeout(context.Background(), *drainTimeout+drainGrace)
+	if !tracker.wait(drainCtx) {
+		log.Printf("shutdown: sessions still open after the drain, closing them")
 	}
-	_ = listener.Close() // 4. QUIC listener
-	_ = udpConn.Close()  // 5. socket last, so CONNECTION_CLOSE frames are sent
+	drainDone()
+
+	// 3. Hard close of anything left: NO_ERROR "relay shutting down".
+	cancelSessions()
+	hardCtx, hardDone := context.WithTimeout(context.Background(), *hardCloseTimeout)
+	defer hardDone()
+	if !tracker.wait(hardCtx) {
+		log.Printf("shutdown: sessions still running after %s, closing anyway", *hardCloseTimeout)
+	}
+
+	// 4. Servers, then the socket last so CONNECTION_CLOSE frames are sent.
+	if err := httpSrv.Shutdown(hardCtx); err != nil {
+		_ = httpSrv.Close() // out of time: drop open HTTP connections
+	}
+	_ = wt.Close() // WebTransport connections and their QUIC conns
+	if !waitTimeout(hardCtx, &conns) {
+		log.Printf("shutdown: connection goroutines still running, closing socket anyway")
+	}
+	_ = listener.Close()
+	_ = udpConn.Close()
 
 	// nil for a signal, otherwise the failure that triggered shutdown.
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {

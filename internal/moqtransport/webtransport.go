@@ -33,6 +33,11 @@ func (s *webtransportStream) Stop(code uint32) {
 	s.stream.CancelRead(webtransport.StreamErrorCode(code))
 }
 
+// SetPriority does nothing: webtransport-go v0.13 has no stream priority
+// API. Priority for WebTransport is session-level in the draft
+// (quic-go/webtransport-go#315), so a per-stream passthrough isn't a given.
+func (s *webtransportStream) SetPriority(int8, bool) {}
+
 func (s *webtransportStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())
 }
@@ -52,6 +57,9 @@ func (s *webtransportSendStream) Close() error {
 func (s *webtransportSendStream) Reset(code uint32) {
 	s.stream.CancelWrite(webtransport.StreamErrorCode(code))
 }
+
+// SetPriority does nothing; see webtransportStream.SetPriority.
+func (s *webtransportSendStream) SetPriority(int8, bool) {}
 
 func (s *webtransportSendStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())

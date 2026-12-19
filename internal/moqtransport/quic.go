@@ -32,6 +32,10 @@ func (s *quicStream) Stop(code uint32) {
 	s.stream.CancelRead(quic.StreamErrorCode(code))
 }
 
+func (s *quicStream) SetPriority(urgency int8, incremental bool) {
+	s.stream.SetPriority(urgency, incremental)
+}
+
 func (s *quicStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())
 }
@@ -50,6 +54,10 @@ func (s *quicSendStream) Close() error {
 
 func (s *quicSendStream) Reset(code uint32) {
 	s.stream.CancelWrite(quic.StreamErrorCode(code))
+}
+
+func (s *quicSendStream) SetPriority(urgency int8, incremental bool) {
+	s.stream.SetPriority(urgency, incremental)
 }
 
 func (s *quicSendStream) StreamID() uint64 {

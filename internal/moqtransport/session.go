@@ -30,6 +30,10 @@ type SendStream interface {
 	io.Closer // FIN: clean end of the send side
 	Reset(uint32)
 	StreamID() uint64
+	// SetPriority sets send scheduling, RFC 9218 style: urgency 0 (sent
+	// first) to 7 (last); incremental streams at the same urgency share
+	// bandwidth round-robin. A transport without priorities ignores it.
+	SetPriority(urgency int8, incremental bool)
 }
 
 type Stream interface {
