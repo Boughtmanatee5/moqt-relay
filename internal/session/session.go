@@ -38,6 +38,7 @@ const (
 type Session struct {
 	cfg       Config
 	transport moqtransport.Session
+	data      DataHandler     // nil: data streams are discarded
 	parent    context.Context // relay context: tells a shutdown apart from other closes
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
@@ -63,14 +64,35 @@ type Session struct {
 	open          atomic.Int32  // requests in progress (Phase 6: live subscriptions)
 }
 
+// DataHandler receives a session's data streams and datagrams (T§11). Its
+// errors follow the session's policy: a *StreamError stops just that
+// stream; any other error ends the session, a *wire.ProtocolError with its
+// own code.
+type DataHandler interface {
+	// HandleDataStream takes over a subgroup or FETCH stream whose type was
+	// already read; r is the stream's only reader. It runs on the stream's
+	// own goroutine and must read the stream promptly or stop it
+	// (T§3.1.3.1).
+	HandleDataStream(ctx context.Context, streamType uint64, r *bufio.Reader, stream moqtransport.ReceiveStream) error
+	// HandleDatagram handles one datagram, on the session's single datagram
+	// goroutine. It should not block.
+	HandleDatagram(ctx context.Context, datagram []byte) error
+}
+
 // New creates a session over t and starts its watcher. The watcher is the
 // only caller of t.CloseWithError: it closes the transport when parent or the
 // session is cancelled, and cancels the session when the transport closes.
-func New(parent context.Context, t moqtransport.Session, cfg Config) *Session {
+//
+// data receives the peer's data streams and datagrams. It holds this
+// session's own state (its Track Aliases), so every session needs its own;
+// that is why it isn't part of cfg, which may be shared. With nil, data
+// streams are read and discarded, and datagrams aren't read.
+func New(parent context.Context, t moqtransport.Session, cfg Config, data DataHandler) *Session {
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &Session{
 		cfg:       cfg.withDefaults(),
 		transport: t,
+		data:      data,
 		parent:    parent,
 		ctx:       ctx,
 		cancel:    cancel,
@@ -167,6 +189,9 @@ func (s *Session) Run() error {
 	s.goSession(s.sendSetup)
 	s.goSession(s.setupTimer)
 	s.goSession(s.drainLoop)
+	if s.data != nil {
+		s.goSession(s.receiveDatagrams)
+	}
 
 	<-s.done          // the watcher has closed the transport
 	s.handlers.Wait() // every goroutine sees the closed transport and exits
@@ -232,6 +257,19 @@ func (s *Session) acceptBidiLoop() error {
 			return fmt.Errorf("accepting bidi stream: %w", err)
 		}
 		s.handlers.Go(func() { s.finishBidi(str, s.handleBidi(str)) })
+	}
+}
+
+// receiveDatagrams hands every datagram to the data handler.
+func (s *Session) receiveDatagrams() error {
+	for {
+		datagram, err := s.transport.ReceiveDatagram(s.ctx)
+		if err != nil {
+			return fmt.Errorf("receiving datagram: %w", err)
+		}
+		if err := s.data.HandleDatagram(s.ctx, datagram); err != nil {
+			return err
+		}
 	}
 }
 
@@ -348,12 +386,14 @@ func (s *Session) handleUni(str moqtransport.ReceiveStream) error {
 	switch {
 	case streamType == wire.MsgSetup:
 		return s.readControlStream(r)
-	case isDataStreamType(streamType):
-		// Phase 5. No subscriptions exist yet, so discard for now.
+	case streamType == wire.StreamTypePadding || (wire.IsDataStreamType(streamType) && s.data == nil):
+		// Padding is discarded (T§11.5.1), as is all data without a handler.
 		if _, err := io.Copy(io.Discard, r); err != nil {
 			return &StreamError{Code: wire.StreamErrInternalError, Reason: err.Error()}
 		}
 		return nil
+	case wire.IsDataStreamType(streamType):
+		return s.data.HandleDataStream(s.ctx, streamType, r, str)
 	default:
 		return &wire.ProtocolError{Code: wire.ErrCodeInvalidStreamHeader, Reason: fmt.Sprintf("stream type %#x", streamType)}
 	}
@@ -527,11 +567,4 @@ func (s *Session) reject(str moqtransport.Stream, code wire.RequestErrorCode, re
 	}
 	_ = str.Close() // best effort: if the FIN fails the stream is already gone
 	return nil
-}
-
-// isDataStreamType reports whether t is a data stream type (T§6.4.1):
-// FETCH_HEADER, SUBGROUP_HEADER (0b0XX1XXXX) or PADDING.
-func isDataStreamType(t uint64) bool {
-	const fetchHeader, padding = 0x05, 0x132B3E28
-	return t == fetchHeader || t == padding || (t < 0x80 && t&0x10 != 0)
 }

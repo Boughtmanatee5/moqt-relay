@@ -97,10 +97,11 @@ type fakeBidi struct {
 	priorities []priority
 }
 
-func newBidi(b []byte) *fakeBidi                { return &fakeBidi{fakeRecv: newRecv(b)} }
-func (f *fakeBidi) Write(p []byte) (int, error) { return f.out.Write(p) }
-func (f *fakeBidi) Close() error                { f.closed = true; return nil }
-func (f *fakeBidi) Reset(code uint32)           { f.resets = append(f.resets, code) }
+func newBidi(b []byte) *fakeBidi                     { return &fakeBidi{fakeRecv: newRecv(b)} }
+func (f *fakeBidi) Write(p []byte) (int, error)      { return f.out.Write(p) }
+func (f *fakeBidi) Close() error                     { f.closed = true; return nil }
+func (f *fakeBidi) Reset(code uint32)                { f.resets = append(f.resets, code) }
+func (f *fakeBidi) SetWriteDeadline(time.Time) error { return nil }
 func (f *fakeBidi) SetPriority(u int8, inc bool) {
 	f.priorities = append(f.priorities, priority{u, inc})
 }
@@ -114,7 +115,7 @@ func pipeBidi() (*fakeBidi, *io.PipeWriter) {
 
 func newSession(t *testing.T, cfg Config) (*Session, *fakeTransport) {
 	ft := newFake(math.MaxUint32)
-	return New(t.Context(), ft, cfg), ft
+	return New(t.Context(), ft, cfg, nil), ft
 }
 
 func requireCode(t *testing.T, err error, want wire.SessionErrorCode) {
@@ -203,7 +204,7 @@ func TestCloseWithErrorSendsCode(t *testing.T) {
 func TestShutdownClosesWithNoError(t *testing.T) {
 	ft := newFake(math.MaxUint32)
 	parent, cancel := context.WithCancel(t.Context())
-	New(parent, ft, Config{})
+	New(parent, ft, Config{}, nil)
 
 	cancel()        // relay shutdown
 	<-ft.ctx.Done() // the watcher has closed the transport
@@ -266,9 +267,97 @@ func TestHandleUniStreamTypes(t *testing.T) {
 
 	for _, typ := range []uint64{0x05, 0x10, 0x1F, 0x7F, 0x132B3E28} { // FETCH_HEADER, SUBGROUP_HEADERs, PADDING
 		in := append(wire.AppendVarint(nil, typ), "payload"...)
-		assert.NoError(t, s.handleUni(newRecv(in)), "data stream type %#x is discarded for now", typ)
+		assert.NoError(t, s.handleUni(newRecv(in)), "without a data handler, data stream type %#x is discarded", typ)
 	}
 	requireCode(t, s.handleUni(newRecv(wire.AppendVarint(nil, 0x80))), wire.ErrCodeInvalidStreamHeader)
+}
+
+// fakeData is a DataHandler that records what it is given and returns err.
+type fakeData struct {
+	err       error
+	mu        sync.Mutex
+	streams   []dataStream
+	datagrams [][]byte
+}
+
+type dataStream struct {
+	streamType uint64
+	rest       []byte // what the handler could read after the type
+}
+
+func (f *fakeData) HandleDataStream(_ context.Context, streamType uint64, r *bufio.Reader, _ moqtransport.ReceiveStream) error {
+	rest, _ := io.ReadAll(r)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.streams = append(f.streams, dataStream{streamType, rest})
+	return f.err
+}
+
+func (f *fakeData) HandleDatagram(_ context.Context, datagram []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.datagrams = append(f.datagrams, datagram)
+	return f.err
+}
+
+func (f *fakeData) received() ([]dataStream, [][]byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]dataStream(nil), f.streams...), append([][]byte(nil), f.datagrams...)
+}
+
+func TestDataStreamsGoToHandler(t *testing.T) {
+	data := &fakeData{}
+	s := New(t.Context(), newFake(math.MaxUint32), Config{}, data)
+
+	for _, typ := range []uint64{0x05, 0x10, 0x7F} { // FETCH_HEADER, SUBGROUP_HEADERs
+		require.NoError(t, s.handleUni(newRecv(append(wire.AppendVarint(nil, typ), "payload"...))))
+	}
+	require.NoError(t, s.handleUni(newRecv(append(wire.AppendVarint(nil, wire.StreamTypePadding), 0, 0, 0))))
+
+	streams, _ := data.received()
+	assert.Equal(t, []dataStream{{0x05, []byte("payload")}, {0x10, []byte("payload")}, {0x7F, []byte("payload")}}, streams,
+		"the handler gets the type and the rest of the stream; padding never reaches it")
+
+	data.err = &StreamError{Code: wire.StreamErrCancelled}
+	recv := newRecv(append(wire.AppendVarint(nil, 0x10), "payload"...))
+	s.finishRecv(recv, s.handleUni(recv))
+	assert.Equal(t, []uint32{uint32(wire.StreamErrCancelled)}, recv.stopped, "the handler's stream error stops the stream")
+}
+
+// datagramTransport feeds datagrams to receiveDatagrams.
+type datagramTransport struct {
+	*fakeTransport
+	incoming chan []byte
+}
+
+func (d *datagramTransport) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	select {
+	case datagram := <-d.incoming:
+		return datagram, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestReceiveDatagrams(t *testing.T) {
+	transport := &datagramTransport{fakeTransport: newFake(math.MaxUint32), incoming: make(chan []byte, 2)}
+	data := &fakeData{}
+	s := New(t.Context(), transport, Config{}, data)
+	done := make(chan error, 1)
+	go func() { done <- s.receiveDatagrams() }()
+
+	transport.incoming <- []byte("one")
+	transport.incoming <- []byte("two")
+	require.Eventually(t, func() bool { _, datagrams := data.received(); return len(datagrams) == 2 }, time.Second, time.Millisecond)
+	_, datagrams := data.received()
+	assert.Equal(t, [][]byte{[]byte("one"), []byte("two")}, datagrams)
+
+	data.mu.Lock()
+	data.err = &wire.ProtocolError{Code: wire.ErrCodeMalformedObject, Reason: "bad"}
+	data.mu.Unlock()
+	transport.incoming <- []byte("three")
+	requireCode(t, <-done, wire.ErrCodeMalformedObject)
 }
 
 // --- control stream ---
@@ -677,9 +766,9 @@ func TestSetupExchange(t *testing.T) {
 	for _, tr := range moqtest.Transports {
 		t.Run(tr.Name, func(t *testing.T) {
 			srvT, cliT := tr.Pair(t)
-			srv := New(t.Context(), srvT, Config{Role: RoleServer, WebTransport: tr.WebTransport, Implementation: "relay"})
+			srv := New(t.Context(), srvT, Config{Role: RoleServer, WebTransport: tr.WebTransport, Implementation: "relay"}, nil)
 			cli := New(t.Context(), cliT, Config{Role: RoleClient, WebTransport: tr.WebTransport, Implementation: "client",
-				MaxControlMessageSize: 1 << 20})
+				MaxControlMessageSize: 1 << 20}, nil)
 			run(t, srv)
 			run(t, cli)
 
@@ -697,7 +786,7 @@ func TestRawClientNeverSendsSetup(t *testing.T) {
 	for _, tr := range moqtest.Transports {
 		t.Run(tr.Name, func(t *testing.T) {
 			srvT, cliT := tr.Pair(t)
-			run(t, New(t.Context(), srvT, Config{WebTransport: tr.WebTransport, SetupTimeout: 100 * time.Millisecond}))
+			run(t, New(t.Context(), srvT, Config{WebTransport: tr.WebTransport, SetupTimeout: 100 * time.Millisecond}, nil))
 
 			code, ok := waitClosed(t, cliT)
 			if tr.WebTransport {
@@ -713,7 +802,7 @@ func TestRawClientClosesControlStream(t *testing.T) {
 	for _, tr := range moqtest.Transports {
 		t.Run(tr.Name, func(t *testing.T) {
 			srvT, cliT := tr.Pair(t)
-			srv := New(t.Context(), srvT, Config{WebTransport: tr.WebTransport})
+			srv := New(t.Context(), srvT, Config{WebTransport: tr.WebTransport}, nil)
 			run(t, srv)
 
 			ctrl, err := cliT.OpenUniStreamSync(t.Context())
@@ -737,7 +826,7 @@ func TestRequestBeforeSetupIsHeld(t *testing.T) {
 	for _, tr := range moqtest.Transports {
 		t.Run(tr.Name, func(t *testing.T) {
 			srvT, cliT := tr.Pair(t)
-			run(t, New(t.Context(), srvT, Config{WebTransport: tr.WebTransport}))
+			run(t, New(t.Context(), srvT, Config{WebTransport: tr.WebTransport}, nil))
 
 			// A request stream first...
 			req, err := cliT.OpenStreamSync(t.Context())
@@ -764,8 +853,8 @@ func TestRequestBeforeSetupIsHeld(t *testing.T) {
 // readyPair runs a server and client session over tr and waits for SETUP.
 func readyPair(t *testing.T, pair moqtest.PairFunc, webTransport bool) (srv, cli *Session, srvT, cliT moqtransport.Session) {
 	srvT, cliT = pair(t)
-	srv = New(t.Context(), srvT, Config{Role: RoleServer, WebTransport: webTransport})
-	cli = New(t.Context(), cliT, Config{Role: RoleClient, WebTransport: webTransport})
+	srv = New(t.Context(), srvT, Config{Role: RoleServer, WebTransport: webTransport}, nil)
+	cli = New(t.Context(), cliT, Config{Role: RoleClient, WebTransport: webTransport}, nil)
 	run(t, srv)
 	run(t, cli)
 	waitSetup(t, srv)
@@ -823,7 +912,7 @@ func TestHeldRequestsDontBlockSetup(t *testing.T) {
 	srvConf.InitialConnectionReceiveWindow = window
 	srvConf.MaxConnectionReceiveWindow = window
 	srvT, cliT := moqtest.QUICPairConfig(t, srvConf)
-	srv := New(t.Context(), srvT, Config{})
+	srv := New(t.Context(), srvT, Config{}, nil)
 	run(t, srv)
 
 	// 8 requests of ~60 KB each, together well over the window, before SETUP.

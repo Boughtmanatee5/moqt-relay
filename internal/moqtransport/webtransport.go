@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"time"
 
 	"github.com/quic-go/webtransport-go"
 )
@@ -38,6 +39,10 @@ func (s *webtransportStream) Stop(code uint32) {
 // (quic-go/webtransport-go#315), so a per-stream passthrough isn't a given.
 func (s *webtransportStream) SetPriority(int8, bool) {}
 
+func (s *webtransportStream) SetWriteDeadline(t time.Time) error {
+	return s.stream.SetWriteDeadline(t)
+}
+
 func (s *webtransportStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())
 }
@@ -60,6 +65,10 @@ func (s *webtransportSendStream) Reset(code uint32) {
 
 // SetPriority does nothing; see webtransportStream.SetPriority.
 func (s *webtransportSendStream) SetPriority(int8, bool) {}
+
+func (s *webtransportSendStream) SetWriteDeadline(t time.Time) error {
+	return s.stream.SetWriteDeadline(t)
+}
 
 func (s *webtransportSendStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())

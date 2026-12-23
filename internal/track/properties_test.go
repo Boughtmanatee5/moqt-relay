@@ -44,9 +44,28 @@ func TestParsePropertiesFindsBothLists(t *testing.T) {
 	assert.Equal(t, uint64(5000), *trackParsed.maxCacheDuration)
 }
 
+// The delivery timeouts are both Track and Object Properties (T§10.1, T§10.2).
+func TestParseDeliveryTimeouts(t *testing.T) {
+	encoded := encodeProperties(t,
+		wire.KeyValue{Type: wire.PropObjectDeliveryTimeout, Value: 100},
+		immutableProperties(t, wire.KeyValue{Type: wire.PropSubgroupDeliveryTimeout, Value: 200}))
+	for _, scope := range []propertyScope{scopeTrack, scopeObject} {
+		parsed, err := parseProperties(encoded, scope)
+		require.NoError(t, err, "%v", scope)
+		require.NotNil(t, parsed.objectTimeout)
+		require.NotNil(t, parsed.subgroupTimeout)
+		assert.Equal(t, uint64(100), *parsed.objectTimeout)
+		assert.Equal(t, uint64(200), *parsed.subgroupTimeout)
+	}
+	twice := encodeProperties(t, wire.KeyValue{Type: wire.PropObjectDeliveryTimeout, Value: 1},
+		immutableProperties(t, wire.KeyValue{Type: wire.PropObjectDeliveryTimeout, Value: 2}))
+	_, err := parseProperties(twice, scopeObject)
+	assert.ErrorIs(t, err, ErrMalformedTrack, "twice, counting Immutable Properties")
+}
+
 func TestParsePropertiesIgnoresUnknown(t *testing.T) {
 	parsed, err := parseProperties(encodeProperties(t,
-		wire.KeyValue{Type: 0x02, Value: 64},
+		wire.KeyValue{Type: 0x10, Value: 64},
 		wire.KeyValue{Type: 0x41, Bytes: []byte("opaque")}), scopeObject)
 	require.NoError(t, err)
 	assert.Equal(t, parsedProperties{}, parsed)

@@ -50,7 +50,7 @@ func loc(groupID, objectID uint64) wire.Location {
 }
 
 func TestNewTrack(t *testing.T) {
-	properties := []byte{0x02, 0x40} // opaque to the cache
+	properties := []byte{0x10, 0x40} // opaque to the cache
 	track, err := New(testName, properties, Config{})
 	require.NoError(t, err)
 	assert.True(t, track.Name().Equal(testName))
@@ -522,7 +522,7 @@ func TestParseMaxCacheDuration(t *testing.T) {
 		has        bool
 	}{
 		{"absent", nil, 0, false},
-		{"other properties only", []byte{0x02, 0x40}, 0, false},
+		{"other properties only", []byte{0x10, 0x40}, 0, false},
 		{"2.5 s", maxCacheProperties(t, 2500), 2500 * time.Millisecond, true},
 		{"too large for time.Duration", maxCacheProperties(t, ^uint64(0)>>1), 0, false},
 	}
@@ -539,6 +539,39 @@ func TestParseMaxCacheDuration(t *testing.T) {
 	assert.ErrorIs(t, err, ErrMalformedTrack)
 	_, err = New(testName, []byte{0x04}, Config{}) // a type with no value
 	assert.ErrorIs(t, err, ErrMalformedTrack)
+}
+
+func TestDefaultPriority(t *testing.T) {
+	priority := func(value uint64) wire.KeyValue {
+		return wire.KeyValue{Type: wire.PropDefaultPublisherPriority, Value: value}
+	}
+	tests := []struct {
+		name       string
+		properties []byte
+		want       uint8
+	}{
+		{"absent", nil, 128},
+		{"present", encodeProperties(t, priority(3)), 3},
+		{"zero", encodeProperties(t, priority(0)), 0},
+		{"255", encodeProperties(t, priority(255)), 255},
+		{"inside Immutable Properties", encodeProperties(t, immutableProperties(t, priority(9))), 9},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			track, err := New(testName, tc.properties, Config{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, track.DefaultPriority())
+		})
+	}
+
+	_, err := New(testName, encodeProperties(t, priority(256)), Config{})
+	assert.ErrorIs(t, err, ErrMalformedTrack, "above 255")
+	_, err = New(testName, encodeProperties(t, immutableProperties(t, priority(2)), priority(1)), Config{})
+	assert.ErrorIs(t, err, ErrMalformedTrack, "twice, counting Immutable Properties")
+
+	obj := newObject(0, 0)
+	obj.Properties = encodeProperties(t, priority(1))
+	assert.ErrorIs(t, newTestTrack(t, Config{}).Append(obj), ErrMalformedTrack, "a Track Property on an object")
 }
 
 func TestRangesExpire(t *testing.T) {
@@ -657,12 +690,12 @@ func TestMalformedConditions(t *testing.T) {
 		{"6: duplicate with different Immutable Properties",
 			func(t *testing.T, track *Track) {
 				obj := newObject(0, 0)
-				obj.Properties = encodeProperties(t, immutableProperties(t, wire.KeyValue{Type: 0x02, Value: 1}))
+				obj.Properties = encodeProperties(t, immutableProperties(t, wire.KeyValue{Type: 0x10, Value: 1}))
 				require.NoError(t, track.Append(obj))
 			},
 			func(t *testing.T, track *Track) (*Object, error) {
 				obj := newObject(0, 0)
-				obj.Properties = encodeProperties(t, immutableProperties(t, wire.KeyValue{Type: 0x02, Value: 2}))
+				obj.Properties = encodeProperties(t, immutableProperties(t, wire.KeyValue{Type: 0x10, Value: 2}))
 				return obj, track.Append(obj)
 			}},
 		{"7: duplicate with a different Delivery Mode",
@@ -772,18 +805,18 @@ func TestDuplicates(t *testing.T) {
 	t.Run("mutable properties differ: replaced, Arrived kept", func(t *testing.T) {
 		clock := newFakeClock()
 		track := newTestTrack(t, Config{Now: clock.Now})
-		original := objectWith(0, 0, encodeProperties(t, wire.KeyValue{Type: 0x02, Value: 1}), StatusNormal)
+		original := objectWith(0, 0, encodeProperties(t, wire.KeyValue{Type: 0x10, Value: 1}), StatusNormal)
 		require.NoError(t, track.Append(original))
 		arrived := original.Arrived
 
 		clock.Advance(time.Second)
-		replacement := objectWith(0, 0, encodeProperties(t, wire.KeyValue{Type: 0x02, Value: 2}), StatusNormal)
+		replacement := objectWith(0, 0, encodeProperties(t, wire.KeyValue{Type: 0x10, Value: 2}), StatusNormal)
 		require.NoError(t, track.Append(replacement))
 
 		cached, _ := track.Lookup(loc(0, 0))
 		assert.Same(t, replacement, cached, "the most recent properties replace the cached ones (T§8.4)")
 		assert.Equal(t, arrived, cached.Arrived, "MAX_CACHE_DURATION still counts from first arrival")
-		assert.Equal(t, encodeProperties(t, wire.KeyValue{Type: 0x02, Value: 1}), original.Properties,
+		assert.Equal(t, encodeProperties(t, wire.KeyValue{Type: 0x10, Value: 1}), original.Properties,
 			"a reader holding the old object keeps it unchanged")
 	})
 
@@ -828,6 +861,89 @@ func TestEndSubgroup(t *testing.T) {
 		requireState(t, track, loc(9, 3), StateUnknown)
 		requireState(t, track, loc(9, 4), StateDoesNotExist)
 	})
+}
+
+// timeoutProperties encodes delivery timeout properties, in milliseconds;
+// 0 leaves one out.
+func timeoutProperties(t *testing.T, objectMilliseconds, subgroupMilliseconds uint64) []byte {
+	t.Helper()
+	var pairs wire.KeyValues
+	if objectMilliseconds != 0 {
+		pairs = append(pairs, wire.KeyValue{Type: wire.PropObjectDeliveryTimeout, Value: objectMilliseconds})
+	}
+	if subgroupMilliseconds != 0 {
+		pairs = append(pairs, wire.KeyValue{Type: wire.PropSubgroupDeliveryTimeout, Value: subgroupMilliseconds})
+	}
+	return encodeProperties(t, pairs...)
+}
+
+func TestAppendStampsDeliveryTimeouts(t *testing.T) {
+	trackTimeouts := DeliveryTimeouts{Object: 100 * time.Millisecond, Subgroup: 200 * time.Millisecond}
+	newTimeoutTrack := func(t *testing.T) *Track {
+		track, err := New(testName, timeoutProperties(t, 100, 200), Config{})
+		require.NoError(t, err)
+		return track
+	}
+
+	t.Run("the Track Properties by default", func(t *testing.T) {
+		track := newTimeoutTrack(t)
+		obj := newObject(0, 0)
+		obj.Timeouts = DeliveryTimeouts{Object: time.Hour} // replaced
+		require.NoError(t, track.Append(obj))
+		assert.Equal(t, trackTimeouts, obj.Timeouts)
+	})
+
+	t.Run("the first object overrides them for its subgroup", func(t *testing.T) {
+		track := newTimeoutTrack(t)
+		first := objectWith(0, 0, timeoutProperties(t, 50, 0), StatusNormal)
+		require.NoError(t, track.Append(first))
+		second := objectWith(0, 1, timeoutProperties(t, 9, 9), StatusNormal) // ignored: not the first
+		require.NoError(t, track.Append(second))
+		otherSubgroup := objectIn(0, 2, 1, 128)
+		require.NoError(t, track.Append(otherSubgroup))
+
+		want := DeliveryTimeouts{Object: 50 * time.Millisecond, Subgroup: 200 * time.Millisecond}
+		assert.Equal(t, want, first.Timeouts)
+		assert.Equal(t, want, second.Timeouts)
+		assert.Equal(t, trackTimeouts, otherSubgroup.Timeouts, "another subgroup keeps the Track values")
+		next := newObject(1, 0)
+		require.NoError(t, track.Append(next))
+		assert.Equal(t, trackTimeouts, next.Timeouts, "and so does the next group")
+	})
+
+	t.Run("datagrams use the Track Properties only", func(t *testing.T) {
+		track := newTimeoutTrack(t)
+		datagram := objectWith(0, 0, timeoutProperties(t, 50, 0), StatusNormal)
+		datagram.Mode = ModeDatagram
+		require.NoError(t, track.Append(datagram))
+		assert.Equal(t, trackTimeouts, datagram.Timeouts)
+	})
+
+	t.Run("a replacing duplicate keeps them", func(t *testing.T) {
+		track := newTimeoutTrack(t)
+		require.NoError(t, track.Append(objectWith(0, 0, timeoutProperties(t, 50, 0), StatusNormal)))
+		replacement := objectWith(0, 0, encodeProperties(t, wire.KeyValue{Type: 0x10, Value: 1}), StatusNormal)
+		require.NoError(t, track.Append(replacement))
+		cached, _ := track.Lookup(loc(0, 0))
+		assert.Same(t, replacement, cached)
+		assert.Equal(t, 50*time.Millisecond, cached.Timeouts.Object)
+	})
+}
+
+// Datagrams belong to no subgroup: their zero Subgroup field mustn't tie
+// them to subgroup 0's priority or final object.
+func TestDatagramsIgnoreSubgroupRules(t *testing.T) {
+	datagram := func(groupID, objectID uint64, priority uint8) *Object {
+		obj := objectIn(groupID, objectID, 0, priority)
+		obj.Mode = ModeDatagram
+		return obj
+	}
+	track := newTestTrack(t, Config{})
+	require.NoError(t, track.Append(objectIn(0, 0, 0, 128)))
+	require.NoError(t, track.Append(datagram(0, 1, 5)), "a different priority from subgroup 0")
+	require.NoError(t, track.EndSubgroup(0, 0, 0, false), "subgroup 0 ends before the datagram")
+	require.NoError(t, track.Append(datagram(0, 2, 7)), "after subgroup 0's final object")
+	require.NoError(t, track.Append(objectIn(1, 0, 0, 3)), "subgroup 0 of the next group keeps its own priority")
 }
 
 // The step 2 and 3 signals also work when the property is inside Immutable

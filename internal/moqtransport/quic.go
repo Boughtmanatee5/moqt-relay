@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/quic-go/quic-go"
 )
@@ -36,6 +37,10 @@ func (s *quicStream) SetPriority(urgency int8, incremental bool) {
 	s.stream.SetPriority(urgency, incremental)
 }
 
+func (s *quicStream) SetWriteDeadline(t time.Time) error {
+	return s.stream.SetWriteDeadline(t)
+}
+
 func (s *quicStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())
 }
@@ -58,6 +63,10 @@ func (s *quicSendStream) Reset(code uint32) {
 
 func (s *quicSendStream) SetPriority(urgency int8, incremental bool) {
 	s.stream.SetPriority(urgency, incremental)
+}
+
+func (s *quicSendStream) SetWriteDeadline(t time.Time) error {
+	return s.stream.SetWriteDeadline(t)
 }
 
 func (s *quicSendStream) StreamID() uint64 {

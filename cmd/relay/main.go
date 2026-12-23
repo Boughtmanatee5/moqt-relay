@@ -21,6 +21,7 @@ import (
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/devcert"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
+	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
 )
 
@@ -157,7 +158,7 @@ func run() error {
 		// Blocks for the life of the session.
 		ms := session.New(sessCtx, moqtransport.NewWebTransportSession(sess), session.Config{
 			Role: session.RoleServer, WebTransport: true, Implementation: Implementation,
-		})
+		}, newReceiver())
 		if err := tracker.run(ms); err != nil {
 			log.Printf("session %s: %v", r.RemoteAddr, err)
 		}
@@ -199,7 +200,7 @@ func run() error {
 			conns.Go(func() {
 				ms := session.New(sessCtx, moqtransport.NewQUICSession(conn), session.Config{
 					Role: session.RoleServer, Implementation: Implementation,
-				})
+				}, newReceiver())
 				if err := tracker.run(ms); err != nil {
 					log.Printf("session %s: %v", conn.RemoteAddr(), err)
 				}
@@ -252,6 +253,14 @@ func run() error {
 
 // waitTimeout waits for wg until ctx is done. It reports whether wg finished.
 // On timeout the waiting goroutine is left behind; the process is exiting.
+// newReceiver returns one session's data handler. The relay subscribes to
+// nothing yet, so its Track Alias table stays empty and any data stream a
+// peer opens is stopped after the alias wait, rather than read and thrown
+// away for as long as the peer sends. Phase 6 registers aliases in it.
+func newReceiver() *relay.Receiver {
+	return relay.NewReceiver(relay.NewAliases(), relay.ReceiverConfig{})
+}
+
 func waitTimeout(ctx context.Context, wg *sync.WaitGroup) bool {
 	done := make(chan struct{})
 	go func() {

@@ -53,7 +53,12 @@ type Track struct {
 	// if hasMaxCacheDuration.
 	maxCacheDuration    time.Duration
 	hasMaxCacheDuration bool
-	now                 func() time.Time
+	// defaultPriority is the DEFAULT_PUBLISHER_PRIORITY Track Property
+	// (T§10.4), or 128.
+	defaultPriority uint8
+	// timeouts are the delivery timeout Track Properties (T§10.1, T§10.2).
+	timeouts DeliveryTimeouts
+	now      func() time.Time
 
 	mu         sync.RWMutex
 	groups     []*group // ascending Group ID; IDs may skip, and a skip means Unknown
@@ -93,6 +98,11 @@ type subgroupState struct {
 	// final is the last Object ID before the subgroup stream's FIN, set by
 	// EndSubgroup. No object in the subgroup may come after it.
 	final *uint64
+	// timeouts are the subgroup's delivery timeouts: the Track Properties,
+	// overridden by the delivery timeout properties of the subgroup's first
+	// cached object (T§10.1, T§10.2), once hasTimeouts.
+	timeouts    DeliveryTimeouts
+	hasTimeouts bool
 }
 
 // stateRange records that every Location in [from, to] is Does Not Exist or
@@ -113,16 +123,24 @@ type Span struct {
 	End    wire.Location // the object's Location for an Exists span
 }
 
+// defaultPublisherPriority is the Publisher Priority when a track has no
+// DEFAULT_PUBLISHER_PRIORITY property (T§10.4).
+const defaultPublisherPriority = 128
+
 // New returns an empty track. properties are its encoded Track Properties,
 // sent unchanged in SUBSCRIBE_OK, FETCH_OK and TRACK_STATUS_OK. The cache
-// reads MAX_CACHE_DURATION from them, so properties that can't be decoded
-// are ErrMalformedTrack.
+// reads MAX_CACHE_DURATION and DEFAULT_PUBLISHER_PRIORITY from them, so
+// properties that can't be decoded are ErrMalformedTrack.
 func New(name wire.FullTrackName, properties []byte, cfg Config) (*Track, error) {
 	parsed, err := parseProperties(properties, scopeTrack)
 	if err != nil {
 		return nil, err
 	}
-	maxCacheDuration, hasMaxCacheDuration := cacheDuration(parsed.maxCacheDuration)
+	maxCacheDuration, hasMaxCacheDuration := millisecondsDuration(parsed.maxCacheDuration)
+	defaultPriority := uint8(defaultPublisherPriority)
+	if parsed.defaultPriority != nil {
+		defaultPriority = uint8(*parsed.defaultPriority) // parseProperties checked it fits
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -133,15 +151,33 @@ func New(name wire.FullTrackName, properties []byte, cfg Config) (*Track, error)
 		retention:           cfg.Retention,
 		maxCacheDuration:    maxCacheDuration,
 		hasMaxCacheDuration: hasMaxCacheDuration,
+		defaultPriority:     defaultPriority,
+		timeouts:            DeliveryTimeouts{}.override(parsed),
 		now:                 now,
 		changed:             make(chan struct{}),
 	}, nil
 }
 
-// cacheDuration converts a MAX_CACHE_DURATION value in milliseconds
-// (T§10.3). A value too large for time.Duration (about 292 years) is
-// treated as no limit.
-func cacheDuration(milliseconds *uint64) (time.Duration, bool) {
+// override returns d with the delivery timeout properties in parsed in place
+// of its values.
+func (d DeliveryTimeouts) override(parsed parsedProperties) DeliveryTimeouts {
+	if timeout, ok := millisecondsDuration(parsed.objectTimeout); ok {
+		d.Object = timeout
+	} else if parsed.objectTimeout != nil {
+		d.Object = 0 // too large to matter: no timeout
+	}
+	if timeout, ok := millisecondsDuration(parsed.subgroupTimeout); ok {
+		d.Subgroup = timeout
+	} else if parsed.subgroupTimeout != nil {
+		d.Subgroup = 0
+	}
+	return d
+}
+
+// millisecondsDuration converts a property value in milliseconds
+// (MAX_CACHE_DURATION, the delivery timeouts). A value too large for
+// time.Duration (about 292 years) is treated as no limit.
+func millisecondsDuration(milliseconds *uint64) (time.Duration, bool) {
 	if milliseconds == nil || *milliseconds > uint64(math.MaxInt64/int64(time.Millisecond)) {
 		return 0, false
 	}
@@ -153,6 +189,11 @@ func (t *Track) Name() wire.FullTrackName { return t.name }
 
 // Properties returns the encoded Track Properties. Callers must not modify them.
 func (t *Track) Properties() []byte { return t.properties }
+
+// DefaultPriority returns the DEFAULT_PUBLISHER_PRIORITY Track Property
+// (T§10.4), or 128 if it is absent. Subgroups and datagrams without a
+// Priority field inherit it.
+func (t *Track) DefaultPriority() uint8 { return t.defaultPriority }
 
 // Append adds obj. It must come after Largest Object, unless it is a
 // duplicate of an object already cached (see appendDuplicate); otherwise it
@@ -209,8 +250,16 @@ func (t *Track) Append(obj *Object) error {
 	if groupGap != nil {
 		lastGroup.priorGroupGap = groupGap
 	}
-	subgroup := lastGroup.subgroup(obj.Subgroup)
-	subgroup.priority, subgroup.hasPriority = obj.Priority, true
+	if obj.Mode == ModeSubgroup {
+		subgroup := lastGroup.subgroup(obj.Subgroup)
+		subgroup.priority, subgroup.hasPriority = obj.Priority, true
+		if !subgroup.hasTimeouts { // the subgroup's first object (T§10.1, T§10.2)
+			subgroup.timeouts, subgroup.hasTimeouts = t.timeouts.override(parsed), true
+		}
+		obj.Timeouts = subgroup.timeouts
+	} else {
+		obj.Timeouts = t.timeouts
+	}
 	for _, newRange := range newRanges {
 		newRange.recorded = now
 		t.ranges = append(t.ranges, newRange)
@@ -230,7 +279,7 @@ func (t *Track) Append(obj *Object) error {
 //   - the same Payload, Immutable Properties, Delivery Mode and Status as
 //     the cached object: accepted with no change, and cursors aren't woken,
 //     so it isn't forwarded twice;
-//   - only the mutable properties differ: the cached object is replaced,
+//   - only the mutable properties (or FirstInSubgroup) differ: the cached object is replaced,
 //     keeping its Arrived time ("the most recent set SHOULD replace any
 //     cached values", T§8.4). Readers holding the old object keep it;
 //   - anything else differs: ErrMalformedTrack.
@@ -260,8 +309,9 @@ func (t *Track) appendDuplicate(obj *Object, parsed parsedProperties) error {
 		// An object's contents must never change (T§2.1).
 		return t.markMalformed(fmt.Errorf("%w: object %v arrived again with a different status", ErrMalformedTrack, location))
 	}
-	if !bytes.Equal(cached.Properties, obj.Properties) {
+	if !bytes.Equal(cached.Properties, obj.Properties) || cached.FirstInSubgroup != obj.FirstInSubgroup {
 		obj.Arrived = cached.Arrived // MAX_CACHE_DURATION still counts from first arrival
+		obj.Timeouts = cached.Timeouts
 		currentGroup.objects[objectIndex] = obj
 	}
 	return nil
@@ -269,8 +319,12 @@ func (t *Track) appendDuplicate(obj *Object, parsed parsedProperties) error {
 
 // checkSubgroup applies the per-subgroup rules (T§12.1): every object in a
 // subgroup has the same Publisher Priority, and none comes after the
-// subgroup's final object. The caller holds t.mu.
+// subgroup's final object. Datagrams belong to no subgroup, so the rules
+// don't apply to them. The caller holds t.mu.
 func (t *Track) checkSubgroup(obj *Object) error {
+	if obj.Mode == ModeDatagram {
+		return nil
+	}
 	currentGroup := t.groupFor(obj.Location.Group)
 	if currentGroup == nil {
 		return nil
@@ -317,7 +371,7 @@ func (t *Track) EndSubgroup(groupID, subgroupID, lastObjectID uint64, endOfGroup
 				ErrMalformedTrack, subgroupID, groupID, *subgroup.final, lastObjectID))
 		}
 		for _, obj := range currentGroup.objects {
-			if obj.Subgroup == subgroupID && obj.Location.Object > lastObjectID {
+			if obj.Mode == ModeSubgroup && obj.Subgroup == subgroupID && obj.Location.Object > lastObjectID {
 				return t.markMalformed(fmt.Errorf("%w: object %v is after subgroup %d's final object %d",
 					ErrMalformedTrack, obj.Location, subgroupID, lastObjectID))
 			}

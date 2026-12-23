@@ -2,6 +2,7 @@ package track
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/wire"
 )
@@ -28,6 +29,9 @@ type parsedProperties struct {
 	priorGroupGap    *uint64 // Object only (T§10.8)
 	priorObjectGap   *uint64 // Object only (T§10.9)
 	maxCacheDuration *uint64 // Track only, in milliseconds (T§10.3)
+	defaultPriority  *uint64 // Track only, DEFAULT_PUBLISHER_PRIORITY (T§10.4)
+	objectTimeout    *uint64 // Track or Object, in milliseconds (T§10.2)
+	subgroupTimeout  *uint64 // Track or Object, in milliseconds (T§10.1)
 	// immutable is the raw Immutable Properties value, compared byte for
 	// byte when a duplicate object arrives (its serialization must not
 	// change, T§10.7).
@@ -42,7 +46,8 @@ type parsedProperties struct {
 //   - a supported property more than once, counting both lists;
 //   - a supported property outside its scope, such as a Track-only property
 //     on an object;
-//   - Immutable Properties more than once, or nested inside itself.
+//   - Immutable Properties more than once, or nested inside itself;
+//   - a DEFAULT_PUBLISHER_PRIORITY above 255.
 func parseProperties(encoded []byte, scope propertyScope) (parsedProperties, error) {
 	var parsed parsedProperties
 	if len(encoded) == 0 {
@@ -84,6 +89,7 @@ func parseProperties(encoded []byte, scope propertyScope) (parsedProperties, err
 func (p *parsedProperties) record(pair wire.KeyValue, scope propertyScope) error {
 	var target **uint64
 	var allowed propertyScope
+	anyScope := false
 	switch pair.Type {
 	case wire.PropPriorGroupIDGap:
 		target, allowed = &p.priorGroupGap, scopeObject
@@ -91,10 +97,19 @@ func (p *parsedProperties) record(pair wire.KeyValue, scope propertyScope) error
 		target, allowed = &p.priorObjectGap, scopeObject
 	case wire.PropMaxCacheDuration:
 		target, allowed = &p.maxCacheDuration, scopeTrack
+	case wire.PropObjectDeliveryTimeout:
+		target, anyScope = &p.objectTimeout, true
+	case wire.PropSubgroupDeliveryTimeout:
+		target, anyScope = &p.subgroupTimeout, true
+	case wire.PropDefaultPublisherPriority:
+		target, allowed = &p.defaultPriority, scopeTrack
+		if pair.Value > math.MaxUint8 {
+			return fmt.Errorf("%w: DEFAULT_PUBLISHER_PRIORITY %d is above 255", ErrMalformedTrack, pair.Value)
+		}
 	default:
 		return nil // opaque to the cache
 	}
-	if scope != allowed {
+	if !anyScope && scope != allowed {
 		return fmt.Errorf("%w: property %#x is only allowed on a %v, found on a %v", ErrMalformedTrack, pair.Type, allowed, scope)
 	}
 	if *target != nil {

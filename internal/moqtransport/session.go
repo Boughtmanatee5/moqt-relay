@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
 
 // CodeRangeError is returned by CloseWithError when the transport cannot carry
@@ -34,6 +35,10 @@ type SendStream interface {
 	// first) to 7 (last); incremental streams at the same urgency share
 	// bandwidth round-robin. A transport without priorities ignores it.
 	SetPriority(urgency int8, incremental bool)
+	// SetWriteDeadline makes Write calls, including one already blocked,
+	// return at t: the bytes written so far and an error matching
+	// os.ErrDeadlineExceeded. The stream stays usable. The zero time clears it.
+	SetWriteDeadline(t time.Time) error
 }
 
 type Stream interface {
