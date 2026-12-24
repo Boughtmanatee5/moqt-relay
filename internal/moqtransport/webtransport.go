@@ -43,6 +43,10 @@ func (s *webtransportStream) SetWriteDeadline(t time.Time) error {
 	return s.stream.SetWriteDeadline(t)
 }
 
+func (s *webtransportStream) Context() context.Context {
+	return s.stream.Context()
+}
+
 func (s *webtransportStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())
 }
@@ -68,6 +72,10 @@ func (s *webtransportSendStream) SetPriority(int8, bool) {}
 
 func (s *webtransportSendStream) SetWriteDeadline(t time.Time) error {
 	return s.stream.SetWriteDeadline(t)
+}
+
+func (s *webtransportSendStream) Context() context.Context {
+	return s.stream.Context()
 }
 
 func (s *webtransportSendStream) StreamID() uint64 {

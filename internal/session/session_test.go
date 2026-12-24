@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"testing/iotest"
@@ -102,6 +105,7 @@ func (f *fakeBidi) Write(p []byte) (int, error)      { return f.out.Write(p) }
 func (f *fakeBidi) Close() error                     { f.closed = true; return nil }
 func (f *fakeBidi) Reset(code uint32)                { f.resets = append(f.resets, code) }
 func (f *fakeBidi) SetWriteDeadline(time.Time) error { return nil }
+func (f *fakeBidi) Context() context.Context         { return context.Background() }
 func (f *fakeBidi) SetPriority(u int8, inc bool) {
 	f.priorities = append(f.priorities, priority{u, inc})
 }
@@ -272,7 +276,7 @@ func TestHandleUniStreamTypes(t *testing.T) {
 	requireCode(t, s.handleUni(newRecv(wire.AppendVarint(nil, 0x80))), wire.ErrCodeInvalidStreamHeader)
 }
 
-// fakeData is a DataHandler that records what it is given and returns err.
+// fakeData is a Handler that records what it is given and returns err.
 type fakeData struct {
 	err       error
 	mu        sync.Mutex
@@ -298,6 +302,12 @@ func (f *fakeData) HandleDatagram(_ context.Context, datagram []byte) error {
 	defer f.mu.Unlock()
 	f.datagrams = append(f.datagrams, datagram)
 	return f.err
+}
+
+// HandleRequest refuses every request, as a handler without request
+// support would.
+func (f *fakeData) HandleRequest(_ context.Context, req *Request) error {
+	return req.Stream.Reject(wire.ReqErrNotSupported, "fake")
 }
 
 func (f *fakeData) received() ([]dataStream, [][]byte) {
@@ -601,6 +611,123 @@ func TestHandleRequestRejectsAsNotSupported(t *testing.T) {
 	assert.Empty(t, str.resets)
 }
 
+// requestHandler is a Handler whose HandleRequest runs serve.
+type requestHandler struct {
+	fakeData
+	serve func(ctx context.Context, req *Request) error
+}
+
+func (h *requestHandler) HandleRequest(ctx context.Context, req *Request) error {
+	return h.serve(ctx, req)
+}
+
+// handlerSession returns a ready session whose handler serves requests with serve.
+func handlerSession(t *testing.T, serve func(ctx context.Context, req *Request) error) *Session {
+	t.Helper()
+	s := New(t.Context(), newFake(math.MaxUint32), Config{}, &requestHandler{serve: serve})
+	s.peer = &wire.Setup{MaxControlMessageSize: wire.DefaultMaxControlMessageSize}
+	close(s.setupDone)
+	return s
+}
+
+// requestUpdateMsg encodes a REQUEST_UPDATE with the given Request ID.
+func requestUpdateMsg(t *testing.T, id uint64) []byte {
+	t.Helper()
+	body, err := (&wire.RequestUpdate{RequestID: id}).AppendBody(nil)
+	require.NoError(t, err)
+	return wire.AppendMessage(nil, wire.MsgRequestUpdate, body)
+}
+
+func TestHandleRequestDispatch(t *testing.T) {
+	var got *Request
+	var s *Session
+	s = handlerSession(t, func(_ context.Context, req *Request) error {
+		got = req
+		assert.Equal(t, int32(1), s.open.Load(), "the request counts as open while it's served")
+		require.NoError(t, req.Stream.Send(&wire.RequestOK{}))
+		return req.Stream.Close()
+	})
+	str := newBidi(subscribeMsg(4))
+	require.NoError(t, s.handleBidi(str))
+
+	require.NotNil(t, got)
+	assert.Equal(t, uint64(4), got.ID)
+	assert.Equal(t, uint64(4), got.Stream.ID())
+	assert.Equal(t, wire.MsgSubscribe, got.Type)
+	assert.Equal(t, subscribeMsg(4)[2:], got.Body, "the body after Type and Length")
+	assert.Zero(t, s.open.Load())
+
+	typ, _, err := wire.ReadMessage(bufio.NewReader(&str.out), wire.DefaultMaxControlMessageSize)
+	require.NoError(t, err)
+	assert.Equal(t, wire.MsgRequestOK, typ)
+	assert.True(t, str.closed)
+}
+
+func TestHandleRequestStreamErrors(t *testing.T) {
+	s := handlerSession(t, func(_ context.Context, req *Request) error {
+		return &StreamError{Code: wire.StreamErrExcessiveLoad, Reason: "busy"}
+	})
+	str := newBidi(subscribeMsg(0))
+	s.finishBidi(str, s.handleBidi(str))
+	assert.Equal(t, []uint32{uint32(wire.StreamErrExcessiveLoad)}, str.resets)
+	assert.Equal(t, []uint32{uint32(wire.StreamErrExcessiveLoad)}, str.stopped)
+}
+
+func TestRequestStreamReadMessage(t *testing.T) {
+	read := func(t *testing.T, later []byte) error {
+		var readErr error
+		s := handlerSession(t, func(_ context.Context, req *Request) error {
+			typ, _, err := req.Stream.ReadMessage()
+			if err == nil {
+				assert.Equal(t, wire.MsgRequestUpdate, typ)
+			}
+			readErr = err
+			_, _, err = req.Stream.ReadMessage()
+			assert.ErrorIs(t, err, io.EOF, "the peer's FIN")
+			return nil
+		})
+		require.NoError(t, s.handleBidi(newBidi(append(subscribeMsg(0), later...))))
+		return readErr
+	}
+	assert.NoError(t, read(t, requestUpdateMsg(t, 2)), "a REQUEST_UPDATE takes a new Request ID")
+	requireCode(t, read(t, requestUpdateMsg(t, 0)), wire.ErrCodeInvalidRequestID) // reused
+	requireCode(t, read(t, requestUpdateMsg(t, 3)), wire.ErrCodeInvalidRequestID) // wrong parity
+}
+
+func TestHandleRequestGoingAwayBeforeHandler(t *testing.T) {
+	s := handlerSession(t, func(context.Context, *Request) error {
+		t.Error("the handler isn't called once our GOAWAY is out")
+		return nil
+	})
+	s.goingAway.Store(true)
+	str := newBidi(subscribeMsg(0))
+	require.NoError(t, s.handleBidi(str))
+	requireRequestError(t, &str.out, wire.ReqErrGoingAway)
+}
+
+func TestOpenRequest(t *testing.T) {
+	for _, tr := range moqtest.Transports {
+		t.Run(tr.Name, func(t *testing.T) {
+			srv, cli, _, _ := readyPair(t, tr.Pair, tr.WebTransport)
+			var ids []uint64
+			for _, sess := range []*Session{cli, cli, srv, srv} {
+				stream, err := sess.OpenRequest(t.Context())
+				require.NoError(t, err)
+				ids = append(ids, stream.ID())
+			}
+			assert.Equal(t, []uint64{0, 2, 1, 3}, ids, "clients use even IDs, servers odd ones, each once")
+		})
+	}
+}
+
+func TestOpenRequestWaitsForSetup(t *testing.T) {
+	s, _ := newSession(t, Config{})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err := s.OpenRequest(ctx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 func TestHandleRequestErrors(t *testing.T) {
 	stream := func(b []byte) *fakeBidi { return newBidi(b) }
 	tests := []struct {
@@ -860,6 +987,61 @@ func readyPair(t *testing.T, pair moqtest.PairFunc, webTransport bool) (srv, cli
 	waitSetup(t, srv)
 	waitSetup(t, cli)
 	return srv, cli, srvT, cliT
+}
+
+// logRecorder collects Config.Logf lines.
+type logRecorder struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logRecorder) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logRecorder) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
+func TestLifecycleLogs(t *testing.T) {
+	for _, tr := range moqtest.Transports {
+		t.Run(tr.Name, func(t *testing.T) {
+			srvT, cliT := tr.Pair(t)
+			srvLog, cliLog := &logRecorder{}, &logRecorder{}
+			srv := New(t.Context(), srvT, Config{Role: RoleServer, WebTransport: tr.WebTransport, Logf: srvLog.logf}, nil)
+			cli := New(t.Context(), cliT, Config{Role: RoleClient, WebTransport: tr.WebTransport, Implementation: "the-client", Logf: cliLog.logf}, nil)
+			run(t, srv)
+			run(t, cli)
+			waitSetup(t, srv)
+			waitSetup(t, cli)
+			srv.CloseWithError(wire.ErrCodeNoError, "bye")
+			require.Eventually(t, func() bool { return len(cliLog.snapshot()) == 3 }, 5*time.Second, time.Millisecond)
+
+			lines := srvLog.snapshot()
+			require.Len(t, lines, 3)
+			assert.Contains(t, lines[0], "connected over "+tr.Name)
+			assert.Contains(t, lines[1], `SETUP: implementation="the-client" max_control_message_size=65535`)
+			assert.Regexp(t, `closed locally after [0-9.]+m?s: .*NO_ERROR.*bye`, lines[2])
+			lines = cliLog.snapshot()
+			assert.Contains(t, lines[0], "opened to the server over "+tr.Name)
+			// Over WebTransport the client may see its control stream close
+			// first (no close codes yet, webtransport-go#393).
+			assert.Regexp(t, `closed (by transport|locally) after [0-9.]+m?s`, lines[2])
+		})
+	}
+}
+
+func TestNoLogfLogsNothing(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	s, _ := newSession(t, Config{})
+	s.CloseWithError(wire.ErrCodeNoError, "bye")
+	assert.Empty(t, buf.String())
 }
 
 func TestGoawayClientLeaves(t *testing.T) {

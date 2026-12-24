@@ -41,6 +41,10 @@ func (s *quicStream) SetWriteDeadline(t time.Time) error {
 	return s.stream.SetWriteDeadline(t)
 }
 
+func (s *quicStream) Context() context.Context {
+	return s.stream.Context()
+}
+
 func (s *quicStream) StreamID() uint64 {
 	return uint64(s.stream.StreamID())
 }
@@ -67,6 +71,10 @@ func (s *quicSendStream) SetPriority(urgency int8, incremental bool) {
 
 func (s *quicSendStream) SetWriteDeadline(t time.Time) error {
 	return s.stream.SetWriteDeadline(t)
+}
+
+func (s *quicSendStream) Context() context.Context {
+	return s.stream.Context()
 }
 
 func (s *quicSendStream) StreamID() uint64 {

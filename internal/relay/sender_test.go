@@ -116,6 +116,8 @@ func (s *fakeStream) Reset(code uint32) {
 
 func (s *fakeStream) StreamID() uint64 { return s.id }
 
+func (s *fakeStream) Context() context.Context { return context.Background() }
+
 func (s *fakeStream) SetWriteDeadline(deadline time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

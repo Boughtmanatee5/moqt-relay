@@ -39,9 +39,13 @@ type ReceiverConfig struct {
 	// aliases, across the whole session. Each object is read whole before
 	// it's counted, so the real peak can exceed it by one object per stream.
 	PendingBytes int64
+	// Events, if set, is called for each ReceiveEvent on the goroutine where
+	// it happens (a stream's, or the datagram loop). It must not block.
+	Events func(ReceiveEvent)
 }
 
-// Receiver is a session's session.DataHandler: it reads the peer's subgroup
+// Receiver is a session's data handler (Peer passes it the session's data
+// streams and datagrams): it reads the peer's subgroup
 // streams and datagrams into the cached tracks its Aliases name (T§11). One
 // Receiver serves one session; it is safe for concurrent use by that
 // session's stream goroutines.
@@ -57,6 +61,10 @@ type Receiver struct {
 	pendingLimit int64
 	pending      atomic.Int64  // bytes buffered for unknown aliases
 	dropped      atomic.Uint64 // objects read but not cached
+	events       func(ReceiveEvent)
+	// fills routes fill streams to our subscriptions (set by Peer; nil:
+	// every FETCH stream is refused).
+	fills *Fills
 }
 
 // NewReceiver returns a receiver that resolves Track Aliases with aliases.
@@ -72,13 +80,41 @@ func NewReceiver(aliases *Aliases, cfg ReceiverConfig) *Receiver {
 		limits:       cfg.Limits,
 		aliasWait:    cfg.AliasWait,
 		pendingLimit: cfg.PendingBytes,
+		events:       cfg.Events,
 	}
 }
 
 // Dropped returns how many objects were read but not cached: out of order,
-// too large, for an alias that never arrived, or a datagram for an unknown
-// alias.
+// too large, for an alias that never arrived, a datagram for an unknown
+// alias, or a malformed datagram. Each also gets an ObjectDropped event.
 func (r *Receiver) Dropped() uint64 { return r.dropped.Load() }
+
+// emit reports event, if anyone listens.
+func (r *Receiver) emit(event ReceiveEvent) {
+	if r.events == nil {
+		return
+	}
+	event.Time = time.Now()
+	r.events(event)
+}
+
+// drop counts an object read but not cached, and reports it. in is the
+// stream it came from, or nil for a datagram.
+func (r *Receiver) drop(reason DropReason, alias uint64, location wire.Location, in *incomingSubgroup) {
+	r.dropped.Add(1)
+	event := ReceiveEvent{Kind: ObjectDropped, TrackAlias: alias, Location: location, Drop: reason}
+	if in != nil {
+		event.FromStream, event.StreamID, event.StreamType, event.Header = true, in.streamID, in.streamType, in.header
+	}
+	r.emit(event)
+}
+
+// dropBuffered drops the objects buffered for a stream's unknown alias.
+func (r *Receiver) dropBuffered(reason DropReason, in *incomingSubgroup, buffered []wire.SubgroupObject) {
+	for _, obj := range buffered {
+		r.drop(reason, in.header.TrackAlias, wire.Location{Group: in.header.GroupID, Object: obj.ObjectID}, in)
+	}
+}
 
 // HandleDataStream reads one subgroup stream into its track. Outcomes:
 //   - FIN: the subgroup's final object is recorded (Track.EndSubgroup), with
@@ -91,22 +127,101 @@ func (r *Receiver) Dropped() uint64 { return r.dropped.Load() }
 //   - a protocol error (a bad header, a truncated object): returned, so the
 //     session closes with its code.
 //
-// An unknown Track Alias is buffered (see receivePending). FETCH streams are
-// stopped with CANCELLED: the relay sends no FETCH yet (Phase 9, Phase 11).
+// An unknown Track Alias is buffered (see receivePending). A FETCH stream is
+// routed by its Request ID to the fill a subscription of ours asked for
+// (receiveFill); any other is stopped with CANCELLED, since we send no FETCH
+// yet (Phase 9).
+//
+// Each stream gets a StreamOpened event once its header is read and one
+// StreamEnded event when it is done.
 func (r *Receiver) HandleDataStream(ctx context.Context, streamType uint64, reader *bufio.Reader, stream moqtransport.ReceiveStream) error {
-	if streamType == wire.StreamTypeFetchHeader {
-		return &session.StreamError{Code: wire.StreamErrCancelled, Reason: "no FETCH is open"}
+	in := &incomingSubgroup{receiver: r, streamID: stream.StreamID(), streamType: streamType}
+	err := r.receiveStream(ctx, in, reader, stream)
+	r.endStream(in, err)
+	return err
+}
+
+// receiveStream does HandleDataStream's work.
+func (r *Receiver) receiveStream(ctx context.Context, in *incomingSubgroup, reader *bufio.Reader, stream moqtransport.ReceiveStream) error {
+	if in.streamType == wire.StreamTypeFetchHeader {
+		return r.receiveFill(in, reader)
 	}
-	subgroup, err := wire.NewSubgroupReader(reader, streamType, r.limits)
+	subgroup, err := wire.NewSubgroupReader(reader, in.streamType, r.limits)
 	if err != nil {
-		return readError(err)
+		return in.readEnded(err)
 	}
-	in := &incomingSubgroup{receiver: r, header: subgroup.Header()}
+	in.header = subgroup.Header()
+	r.emit(ReceiveEvent{Kind: StreamOpened, TrackAlias: in.header.TrackAlias, FromStream: true,
+		StreamID: in.streamID, StreamType: in.streamType, Header: in.header})
 	if cached, ok := r.aliases.Lookup(in.header.TrackAlias); ok {
 		in.cached = cached
 		return in.receive(subgroup.Next)
 	}
 	return r.receivePending(ctx, in, subgroup, stream)
+}
+
+// receiveFill reads a FETCH stream into the fill registered for its Request
+// ID: entries as they arrive, then how the stream ended. A stream for no
+// registered fill, or a second one for the same fill, is stopped with
+// CANCELLED.
+func (r *Receiver) receiveFill(in *incomingSubgroup, reader *bufio.Reader) error {
+	requestID, err := wire.ReadFetchRequestID(reader)
+	if err != nil {
+		return in.readEnded(err)
+	}
+	in.requestID = requestID
+	r.emit(ReceiveEvent{Kind: StreamOpened, FromStream: true, StreamID: in.streamID, StreamType: in.streamType, RequestID: requestID})
+	var fill *Fill
+	if r.fills != nil {
+		fill, _ = r.fills.Lookup(requestID)
+	}
+	if fill == nil || !fill.claim() {
+		return &session.StreamError{Code: wire.StreamErrCancelled, Reason: fmt.Sprintf("no fill for request %d", requestID)}
+	}
+	fetch, err := wire.NewFetchReader(reader, requestID, fill.order, r.limits)
+	if err != nil {
+		fill.finish(err)
+		return &session.StreamError{Code: wire.StreamErrInternalError, Reason: err.Error()}
+	}
+	for {
+		entry, err := fetch.Next()
+		if err == io.EOF {
+			in.readErr = io.EOF
+			fill.finish(io.EOF)
+			return nil
+		}
+		if err != nil {
+			fill.finish(err)
+			return in.readEnded(err)
+		}
+		in.received++
+		fill.push(FillEntry{FetchEntry: entry, Arrived: time.Now()})
+	}
+}
+
+// endStream reports how a stream ended, from what receiveStream returned
+// and the error that ended its reading.
+func (r *Receiver) endStream(in *incomingSubgroup, err error) {
+	if r.events == nil {
+		return
+	}
+	event := ReceiveEvent{Kind: StreamEnded, TrackAlias: in.header.TrackAlias, FromStream: true,
+		StreamID: in.streamID, StreamType: in.streamType, Header: in.header, Objects: in.received, RequestID: in.requestID}
+	streamErr, stopped := errors.AsType[*session.StreamError](err)
+	code, remote, isReset := moqtransport.StreamErrorCode(in.readErr)
+	switch {
+	case stopped:
+		event.End, event.Code = EndStopped, uint64(streamErr.Code)
+	case err != nil:
+		event.End, event.Err = EndProtocolError, err
+	case errors.Is(in.readErr, io.EOF):
+		event.End = EndFIN
+	case isReset && remote:
+		event.End, event.Code = EndReset, code
+	default:
+		event.End = EndSessionClosed
+	}
+	r.emit(event)
 }
 
 // readResult is one SubgroupReader.Next result.
@@ -167,17 +282,19 @@ func (r *Receiver) receivePending(ctx context.Context, in *incomingSubgroup, sub
 		select {
 		case result := <-pendingResults:
 			if result.err == io.EOF {
+				in.readErr = io.EOF
 				ended, pendingResults = true, nil
 				continue
 			}
 			if result.err != nil {
-				r.dropped.Add(uint64(len(buffered)))
-				return readError(result.err)
+				r.dropBuffered(DropUnknownAlias, in, buffered)
+				return in.readEnded(result.err)
 			}
+			in.received++
 			size := int64(len(result.obj.Payload) + len(result.obj.Properties))
 			if r.pending.Add(size) > r.pendingLimit {
 				r.pending.Add(-size)
-				r.dropped.Add(uint64(len(buffered)) + 1)
+				r.dropBuffered(DropOverBudget, in, append(buffered, result.obj))
 				return &session.StreamError{Code: wire.StreamErrExcessiveLoad,
 					Reason: fmt.Sprintf("too much data buffered for unknown Track Aliases (Track Alias %d)", alias)}
 			}
@@ -186,11 +303,11 @@ func (r *Receiver) receivePending(ctx context.Context, in *incomingSubgroup, sub
 		case <-registered:
 			var ok bool
 			if cached, ok = r.aliases.Lookup(alias); !ok {
-				r.dropped.Add(uint64(len(buffered)))
+				r.dropBuffered(DropUnknownAlias, in, buffered)
 				return &session.StreamError{Code: wire.StreamErrCancelled, Reason: fmt.Sprintf("Track Alias %d was unregistered", alias)}
 			}
 		case <-timer.C:
-			r.dropped.Add(uint64(len(buffered)))
+			r.dropBuffered(DropAliasTimeout, in, buffered)
 			return &session.StreamError{Code: wire.StreamErrCancelled,
 				Reason: fmt.Sprintf("unknown Track Alias %d after %v", alias, r.aliasWait)}
 		case <-ctx.Done():
@@ -215,7 +332,9 @@ func (r *Receiver) receivePending(ctx context.Context, in *incomingSubgroup, sub
 	})
 }
 
-// readError maps a data stream read error to the session's policy.
+// readError maps a data stream read error to the session's policy:
+// protocol errors close the session, an oversized object stops the stream,
+// and anything else (a reset, the session closing) just ends it.
 func readError(err error) error {
 	if _, ok := errors.AsType[*wire.ProtocolError](err); ok {
 		return err // ends the session with its code
@@ -226,13 +345,25 @@ func readError(err error) error {
 	return nil // the peer reset the stream, or the session is closing
 }
 
-// incomingSubgroup is one subgroup stream being appended to its track.
+// incomingSubgroup is one data stream being received, and appended to its
+// track once its header is read.
 type incomingSubgroup struct {
-	receiver *Receiver
-	header   wire.SubgroupHeader // as read; SubgroupID is set below for SubgroupIDFirstObject
-	cached   *track.Track
-	read     int    // objects read from the stream
-	lastID   uint64 // the last object's ID, once read > 0
+	receiver   *Receiver
+	streamID   uint64
+	streamType uint64
+	header     wire.SubgroupHeader // as read; SubgroupID is set below for SubgroupIDFirstObject
+	cached     *track.Track
+	read       int    // objects appended (or offered to the track) from the stream
+	lastID     uint64 // the last object's ID, once read > 0
+	received   int    // objects (FETCH: entries) read from the stream, including dropped ones
+	readErr    error  // what ended reading: io.EOF for a FIN, or the stream's error
+	requestID  uint64 // a FETCH stream's, once read
+}
+
+// readEnded records the error that ended reading and maps it (readError).
+func (in *incomingSubgroup) readEnded(err error) error {
+	in.readErr = err
+	return readError(err)
 }
 
 // receive appends every object next returns, until the stream ends.
@@ -240,11 +371,13 @@ func (in *incomingSubgroup) receive(next func() (wire.SubgroupObject, error)) er
 	for {
 		obj, err := next()
 		if err == io.EOF {
+			in.readErr = io.EOF
 			return in.finish()
 		}
 		if err != nil {
-			return readError(err)
+			return in.readEnded(err)
 		}
+		in.received++
 		if err := in.add(obj); err != nil {
 			return err
 		}
@@ -264,7 +397,7 @@ func (in *incomingSubgroup) add(obj wire.SubgroupObject) error {
 	if !in.header.HasPriority {
 		priority = in.cached.DefaultPriority()
 	}
-	return in.receiver.append(in.cached, &track.Object{
+	return in.receiver.append(in.cached, in, &track.Object{
 		Location:        wire.Location{Group: in.header.GroupID, Object: obj.ObjectID},
 		Subgroup:        in.header.SubgroupID,
 		Priority:        priority,
@@ -289,9 +422,9 @@ func (in *incomingSubgroup) finish() error {
 	return err
 }
 
-// append adds obj to cached and maps the outcome: malformed is a
-// MALFORMED_TRACK stream error; out of order is dropped and counted.
-func (r *Receiver) append(cached *track.Track, obj *track.Object) error {
+// append adds obj, from the stream in, to cached and maps the outcome:
+// malformed is a MALFORMED_TRACK stream error; out of order is dropped.
+func (r *Receiver) append(cached *track.Track, in *incomingSubgroup, obj *track.Object) error {
 	err := cached.Append(obj)
 	switch {
 	case err == nil:
@@ -299,7 +432,7 @@ func (r *Receiver) append(cached *track.Track, obj *track.Object) error {
 	case errors.Is(err, track.ErrMalformedTrack):
 		return &session.StreamError{Code: wire.StreamErrMalformedTrack, Reason: err.Error()}
 	case errors.Is(err, track.ErrOutOfOrder):
-		r.dropped.Add(1)
+		r.drop(DropOutOfOrder, in.header.TrackAlias, obj.Location, in)
 		return nil
 	default:
 		return &session.StreamError{Code: wire.StreamErrInternalError, Reason: err.Error()}
@@ -308,7 +441,8 @@ func (r *Receiver) append(cached *track.Track, obj *track.Object) error {
 
 // HandleDatagram appends one OBJECT_DATAGRAM to its track. Padding is
 // ignored; a datagram that is too large, for an unknown Track Alias
-// (T§3.1.3.1 allows dropping), or out of order is dropped and counted.
+// (T§3.1.3.1 allows dropping), out of order or malformed is dropped (and
+// counted, with an ObjectDropped event).
 // END_OF_GROUP marks the rest of the group Does Not Exist. A malformed track
 // can't be answered on a datagram: the track records it (Track.Malformed)
 // for its owner. Protocol errors are returned, so the session closes.
@@ -318,21 +452,21 @@ func (r *Receiver) HandleDatagram(_ context.Context, datagram []byte) error {
 	case errors.Is(err, wire.ErrPaddingDatagram):
 		return nil
 	case errors.Is(err, wire.ErrObjectTooLarge):
-		r.dropped.Add(1)
+		r.drop(DropTooLarge, 0, wire.Location{}, nil)
 		return nil
 	case err != nil:
 		return err
 	}
+	location := wire.Location{Group: decoded.GroupID, Object: decoded.ObjectID}
 	cached, ok := r.aliases.Lookup(decoded.TrackAlias)
 	if !ok {
-		r.dropped.Add(1)
+		r.drop(DropUnknownAlias, decoded.TrackAlias, location, nil)
 		return nil
 	}
 	priority := decoded.Priority
 	if !decoded.HasPriority {
 		priority = cached.DefaultPriority()
 	}
-	location := wire.Location{Group: decoded.GroupID, Object: decoded.ObjectID}
 	err = cached.Append(&track.Object{
 		Location: location,
 		Priority: priority,
@@ -343,11 +477,13 @@ func (r *Receiver) HandleDatagram(_ context.Context, datagram []byte) error {
 		Payload:    bytes.Clone(decoded.Payload),
 	})
 	if errors.Is(err, track.ErrOutOfOrder) {
-		r.dropped.Add(1)
+		r.drop(DropOutOfOrder, decoded.TrackAlias, location, nil)
 		return nil
 	}
 	if err != nil {
-		return nil // malformed: recorded by the track
+		// Malformed: the track records it (there is no stream to stop).
+		r.drop(DropMalformed, decoded.TrackAlias, location, nil)
+		return nil
 	}
 	if decoded.EndOfGroup && location.Object < math.MaxUint64 {
 		// An error makes the track malformed, which it records.

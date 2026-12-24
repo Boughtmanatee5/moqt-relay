@@ -47,17 +47,22 @@ type SchedulerConfig struct {
 var ErrDeliveryTimeout = errors.New("relay: delivery timeout")
 
 // Priority orders writes from different senders (T§5.1.2): subscriber
-// priority first, then publisher priority. Lower numbers go first.
+// priority first, then publisher priority (lower numbers go first), then a
+// fill stream's write before a subscription's (rule 4: in the same group a
+// fill-delivered object goes first). Rule 3's exception, that a fill whose
+// group order differs from the subscription's goes second, isn't applied.
 type Priority struct {
 	Subscriber uint8
 	Publisher  uint8
+	Fill       bool // a fill stream's write
 }
 
 // Scheduler decides which of a session's senders writes next (T§5.1.2).
 //
 // Each sender queues at most one write at a time, the next object in its
 // own order (cache order: ascending groups), so the scheduler only compares
-// senders: by Priority, then first come first served. That covers group
+// senders: by Priority (including fill before subscription), then first
+// come first served. That covers group
 // order and subgroup order within a subscription for ascending,
 // one-subgroup-per-group tracks such as MSF; descending group order would
 // need a sender that reads several groups at once.
@@ -101,6 +106,8 @@ func (r *writeRequest) before(other *writeRequest) bool {
 		return r.priority.Subscriber < other.priority.Subscriber
 	case r.priority.Publisher != other.priority.Publisher:
 		return r.priority.Publisher < other.priority.Publisher
+	case r.priority.Fill != other.priority.Fill:
+		return r.priority.Fill
 	}
 	return r.seq < other.seq
 }

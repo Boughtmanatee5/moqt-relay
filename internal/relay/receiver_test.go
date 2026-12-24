@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport/moqtest"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
 	"github.com/Boughtmanatee5/moqt-relay/internal/track"
@@ -93,6 +95,11 @@ func (s *fakeRecvStream) finish(end error) {
 
 func (s *fakeRecvStream) fin()   { s.finish(io.EOF) }
 func (s *fakeRecvStream) reset() { s.finish(errFakeReset) }
+
+// resetWith ends the stream as a peer reset with code would, on quic-go.
+func (s *fakeRecvStream) resetWith(code uint64) {
+	s.finish(&quic.StreamError{ErrorCode: quic.StreamErrorCode(code), Remote: true})
+}
 
 func (s *fakeRecvStream) stopCodes() []uint32 {
 	s.mu.Lock()
@@ -489,15 +496,15 @@ func TestCopyTrackAcrossConnection(t *testing.T) {
 	for _, tr := range moqtest.Transports {
 		t.Run(tr.Name, func(t *testing.T) {
 			srvT, cliT := tr.Pair(t)
-			aliases := NewAliases()
+			peer := NewPeer(track.NewCache(), cliT, PeerConfig{})
 			copied := newTrack(t, track.Config{})
-			require.NoError(t, aliases.Register(testAlias, copied))
-			receiver := NewReceiver(aliases, ReceiverConfig{})
+			require.NoError(t, peer.aliases.Register(testAlias, copied))
+			receiver := peer.receiver
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			srv := session.New(ctx, srvT, session.Config{Role: session.RoleServer, WebTransport: tr.WebTransport}, nil)
-			cli := session.New(ctx, cliT, session.Config{Role: session.RoleClient, WebTransport: tr.WebTransport}, receiver)
+			cli := session.New(ctx, cliT, session.Config{Role: session.RoleClient, WebTransport: tr.WebTransport}, peer)
 			for _, sess := range []*session.Session{srv, cli} {
 				done := make(chan error, 1)
 				go func() { done <- sess.Run() }()
@@ -552,4 +559,280 @@ func TestCopyTrackAcrossConnection(t *testing.T) {
 			assert.Zero(t, receiver.Dropped())
 		})
 	}
+}
+
+// --- events ---
+
+// eventLog records ReceiveEvents.
+type eventLog struct {
+	mu     sync.Mutex
+	events []ReceiveEvent
+}
+
+func (l *eventLog) record(event ReceiveEvent) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, event)
+}
+
+func (l *eventLog) snapshot() []ReceiveEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]ReceiveEvent(nil), l.events...)
+}
+
+// ofKind returns the recorded events of kind.
+func (l *eventLog) ofKind(kind ReceiveEventKind) []ReceiveEvent {
+	var matching []ReceiveEvent
+	for _, event := range l.snapshot() {
+		if event.Kind == kind {
+			matching = append(matching, event)
+		}
+	}
+	return matching
+}
+
+// ended returns the one StreamEnded event.
+func (l *eventLog) ended(t *testing.T) ReceiveEvent {
+	t.Helper()
+	ended := l.ofKind(StreamEnded)
+	require.Len(t, ended, 1)
+	return ended[0]
+}
+
+func TestReceiverStreamEvents(t *testing.T) {
+	header := wire.SubgroupHeader{TrackAlias: testAlias, GroupID: 3, HasPriority: true, Priority: 10, FirstObject: true}
+	objects := []wire.SubgroupObject{payloadObject(0, "a"), payloadObject(1, "b")}
+
+	t.Run("FIN", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := newReceiverFor(t, newTrack(t, track.Config{}), ReceiverConfig{Events: log.record})
+		require.NoError(t, receiveStream(t, receiver, streamOf(subgroupBytes(t, header, objects...))))
+
+		opened := log.ofKind(StreamOpened)
+		require.Len(t, opened, 1)
+		assert.True(t, opened[0].FromStream)
+		assert.Equal(t, uint64(testAlias), opened[0].TrackAlias)
+		assert.Equal(t, uint64(3), opened[0].Header.GroupID)
+		assert.True(t, opened[0].Header.FirstObject)
+		assert.Equal(t, header.Type(), opened[0].StreamType)
+		assert.False(t, opened[0].Time.IsZero())
+
+		ended := log.ended(t)
+		assert.Equal(t, EndFIN, ended.End)
+		assert.Equal(t, 2, ended.Objects)
+		assert.Equal(t, opened[0].StreamID, ended.StreamID)
+	})
+
+	t.Run("reset by the peer", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := newReceiverFor(t, newTrack(t, track.Config{}), ReceiverConfig{Events: log.record})
+		stream := newRecvStream()
+		stream.send(subgroupBytes(t, header, objects[0]))
+		stream.resetWith(uint64(wire.StreamErrDeliveryTimeout))
+		require.NoError(t, receiveStream(t, receiver, stream))
+		ended := log.ended(t)
+		assert.Equal(t, EndReset, ended.End)
+		assert.Equal(t, uint64(wire.StreamErrDeliveryTimeout), ended.Code)
+		assert.Equal(t, 1, ended.Objects)
+	})
+
+	t.Run("session closed", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := newReceiverFor(t, newTrack(t, track.Config{}), ReceiverConfig{Events: log.record})
+		stream := newRecvStream()
+		stream.send(subgroupBytes(t, header))
+		stream.reset() // not a stream reset: the connection went away
+		require.NoError(t, receiveStream(t, receiver, stream))
+		assert.Equal(t, EndSessionClosed, log.ended(t).End)
+	})
+
+	t.Run("stopped: malformed track", func(t *testing.T) {
+		log := &eventLog{}
+		cached := newTrack(t, track.Config{})
+		require.NoError(t, cached.Append(&track.Object{Location: loc(3, 0), Priority: 10, Payload: []byte("original")}))
+		receiver := newReceiverFor(t, cached, ReceiverConfig{Events: log.record})
+		stream := newRecvStream()
+		stream.send(subgroupBytes(t, header, objects[0]))
+		requireStreamError(t, waitRun(t, handleStream(t, receiver, stream)), wire.StreamErrMalformedTrack)
+		ended := log.ended(t)
+		assert.Equal(t, EndStopped, ended.End)
+		assert.Equal(t, uint64(wire.StreamErrMalformedTrack), ended.Code)
+	})
+
+	t.Run("stopped: too large", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := newReceiverFor(t, newTrack(t, track.Config{}), ReceiverConfig{Limits: wire.ObjectLimits{MaxPayload: 1}, Events: log.record})
+		stream := newRecvStream()
+		stream.send(subgroupBytes(t, header, payloadObject(0, "too large")))
+		requireStreamError(t, waitRun(t, handleStream(t, receiver, stream)), wire.StreamErrExcessiveLoad)
+		assert.Equal(t, uint64(wire.StreamErrExcessiveLoad), log.ended(t).Code)
+	})
+
+	t.Run("protocol error", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := newReceiverFor(t, newTrack(t, track.Config{}), ReceiverConfig{Events: log.record})
+		whole := subgroupBytes(t, header, objects[0])
+		requireProtocolError(t, receiveStream(t, receiver, streamOf(whole[:len(whole)-1])), wire.ErrCodeTruncatedObject)
+		ended := log.ended(t)
+		assert.Equal(t, EndProtocolError, ended.End)
+		assert.Error(t, ended.Err)
+	})
+
+	t.Run("FETCH stream refused", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := NewReceiver(NewAliases(), ReceiverConfig{Events: log.record})
+		requireStreamError(t, receiveStream(t, receiver, streamOf(append(wire.AppendVarint(nil, wire.StreamTypeFetchHeader), 0x01))), wire.StreamErrCancelled)
+		opened := log.ofKind(StreamOpened)
+		require.Len(t, opened, 1)
+		assert.Equal(t, wire.StreamTypeFetchHeader, opened[0].StreamType)
+		assert.Equal(t, EndStopped, log.ended(t).End)
+	})
+}
+
+func TestReceiverDropEvents(t *testing.T) {
+	t.Run("out of order", func(t *testing.T) {
+		log := &eventLog{}
+		cached := newTrack(t, track.Config{})
+		require.NoError(t, cached.Append(object(5, 0, 0)))
+		receiver := newReceiverFor(t, cached, ReceiverConfig{Events: log.record})
+		header := wire.SubgroupHeader{TrackAlias: testAlias, GroupID: 1, HasPriority: true, Priority: 10}
+		require.NoError(t, receiveStream(t, receiver, streamOf(subgroupBytes(t, header, payloadObject(0, "a"), payloadObject(1, "b")))))
+
+		drops := log.ofKind(ObjectDropped)
+		require.Len(t, drops, 2)
+		assert.Equal(t, DropOutOfOrder, drops[0].Drop)
+		assert.Equal(t, loc(1, 0), drops[0].Location)
+		assert.Equal(t, loc(1, 1), drops[1].Location)
+		assert.True(t, drops[0].FromStream)
+		assert.Equal(t, 2, log.ended(t).Objects, "dropped objects were still read")
+	})
+
+	t.Run("alias never registered", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := NewReceiver(NewAliases(), ReceiverConfig{AliasWait: 20 * time.Millisecond, Events: log.record})
+		header := wire.SubgroupHeader{TrackAlias: testAlias, GroupID: 2, HasPriority: true, Priority: 10}
+		stream := newRecvStream()
+		stream.send(subgroupBytes(t, header, payloadObject(0, "a"), payloadObject(4, "b")))
+		requireStreamError(t, waitRun(t, handleStream(t, receiver, stream)), wire.StreamErrCancelled)
+
+		drops := log.ofKind(ObjectDropped)
+		require.Len(t, drops, 2)
+		assert.Equal(t, DropAliasTimeout, drops[0].Drop)
+		assert.Equal(t, []wire.Location{loc(2, 0), loc(2, 4)}, []wire.Location{drops[0].Location, drops[1].Location})
+		ended := log.ended(t)
+		assert.Equal(t, EndStopped, ended.End)
+		assert.Equal(t, uint64(wire.StreamErrCancelled), ended.Code)
+		assert.Equal(t, 2, ended.Objects)
+	})
+
+	t.Run("over the buffer budget", func(t *testing.T) {
+		log := &eventLog{}
+		receiver := NewReceiver(NewAliases(), ReceiverConfig{AliasWait: 5 * time.Second, PendingBytes: 3, Events: log.record})
+		header := wire.SubgroupHeader{TrackAlias: testAlias, GroupID: 2, HasPriority: true, Priority: 10}
+		stream := newRecvStream()
+		stream.send(subgroupBytes(t, header, payloadObject(0, "ab"), payloadObject(1, "cd")))
+		requireStreamError(t, waitRun(t, handleStream(t, receiver, stream)), wire.StreamErrExcessiveLoad)
+		drops := log.ofKind(ObjectDropped)
+		require.Len(t, drops, 2, "the buffered object and the one that didn't fit")
+		assert.Equal(t, DropOverBudget, drops[1].Drop)
+		assert.Equal(t, loc(2, 1), drops[1].Location)
+	})
+
+	t.Run("datagrams", func(t *testing.T) {
+		log := &eventLog{}
+		cached := newTrack(t, track.Config{})
+		require.NoError(t, cached.Append(&track.Object{Location: loc(0, 0), Priority: 1, Mode: track.ModeDatagram, Payload: []byte("original")}))
+		receiver := newReceiverFor(t, cached, ReceiverConfig{Limits: wire.ObjectLimits{MaxPayload: 16}, Events: log.record})
+		ctx := t.Context()
+		require.NoError(t, receiver.HandleDatagram(ctx, datagramBytes(t, wire.ObjectDatagram{TrackAlias: testAlias + 1, GroupID: 7, ObjectID: 2, Payload: []byte("x")})))
+		require.NoError(t, receiver.HandleDatagram(ctx, datagramBytes(t, wire.ObjectDatagram{TrackAlias: testAlias, Payload: []byte("seventeen bytes!!")})))
+		require.NoError(t, receiver.HandleDatagram(ctx, datagramBytes(t, wire.ObjectDatagram{TrackAlias: testAlias, Priority: 1, HasPriority: true, Payload: []byte("changed")})))
+
+		drops := log.ofKind(ObjectDropped)
+		require.Len(t, drops, 3)
+		assert.Equal(t, DropUnknownAlias, drops[0].Drop)
+		assert.Equal(t, uint64(testAlias+1), drops[0].TrackAlias)
+		assert.Equal(t, loc(7, 2), drops[0].Location)
+		assert.False(t, drops[0].FromStream)
+		assert.Equal(t, DropTooLarge, drops[1].Drop)
+		assert.Equal(t, DropMalformed, drops[2].Drop)
+		assert.Equal(t, uint64(3), receiver.Dropped())
+	})
+}
+
+// --- fill streams ---
+
+// fetchStreamBytes encodes a FETCH stream (type included) with entries.
+func fetchStreamBytes(t *testing.T, requestID uint64, order wire.GroupOrder, entries ...wire.FetchEntry) []byte {
+	t.Helper()
+	writer, err := wire.NewFetchWriter(requestID, order)
+	require.NoError(t, err)
+	encoded := writer.AppendHeader(nil)
+	for _, entry := range entries {
+		encoded, err = writer.AppendEntry(encoded, entry)
+		require.NoError(t, err)
+	}
+	return encoded
+}
+
+// fillReceiver returns a receiver with a fill registered for requestID.
+func fillReceiver(t *testing.T, requestID uint64, order wire.GroupOrder, events func(ReceiveEvent)) (*Receiver, *Fill) {
+	t.Helper()
+	receiver := NewReceiver(NewAliases(), ReceiverConfig{Events: events})
+	receiver.fills = NewFills()
+	fill := newFill(order)
+	require.NoError(t, receiver.fills.Register(requestID, fill))
+	return receiver, fill
+}
+
+func TestReceiverFillStream(t *testing.T) {
+	log := &eventLog{}
+	receiver, fill := fillReceiver(t, 6, wire.GroupOrderDescending, log.record)
+	entries := []wire.FetchEntry{objectEntry(5, 0), objectEntry(5, 1), rangeEntry(wire.RangeUnknown, 4, math.MaxUint64), objectEntry(3, 2)}
+	require.NoError(t, receiveStream(t, receiver, streamOf(fetchStreamBytes(t, 6, wire.GroupOrderDescending, entries...))))
+
+	for _, want := range entries {
+		got, err := fill.Next(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, want.Kind, got.Kind)
+		assert.Equal(t, want.Location, got.Location, "decoded with the fill's group order")
+		assert.False(t, got.Arrived.IsZero())
+	}
+	_, err := fill.Next(t.Context())
+	assert.ErrorIs(t, err, io.EOF, "FIN")
+
+	opened := log.ofKind(StreamOpened)
+	require.Len(t, opened, 1)
+	assert.Equal(t, uint64(6), opened[0].RequestID)
+	ended := log.ended(t)
+	assert.Equal(t, EndFIN, ended.End)
+	assert.Equal(t, 4, ended.Objects, "entries")
+	assert.Equal(t, uint64(6), ended.RequestID)
+}
+
+func TestReceiverFillStreamReset(t *testing.T) {
+	receiver, fill := fillReceiver(t, 2, wire.GroupOrderAscending, nil)
+	stream := newRecvStream()
+	stream.send(fetchStreamBytes(t, 2, wire.GroupOrderAscending, objectEntry(1, 0)))
+	stream.resetWith(uint64(wire.StreamErrCancelled))
+	require.NoError(t, receiveStream(t, receiver, stream))
+	_, err := fill.Next(t.Context())
+	require.NoError(t, err)
+	_, err = fill.Next(t.Context())
+	code, remote, ok := moqtransport.StreamErrorCode(err)
+	require.True(t, ok, "%v", err)
+	assert.True(t, remote)
+	assert.Equal(t, uint64(wire.StreamErrCancelled), code)
+}
+
+func TestReceiverRefusesUnknownFetchStreams(t *testing.T) {
+	receiver, _ := fillReceiver(t, 2, wire.GroupOrderAscending, nil)
+	unknown := streamOf(fetchStreamBytes(t, 8, wire.GroupOrderAscending, objectEntry(1, 0)))
+	requireStreamError(t, receiveStream(t, receiver, unknown), wire.StreamErrCancelled)
+
+	first := streamOf(fetchStreamBytes(t, 2, wire.GroupOrderAscending, objectEntry(1, 0)))
+	require.NoError(t, receiveStream(t, receiver, first))
+	second := streamOf(fetchStreamBytes(t, 2, wire.GroupOrderAscending, objectEntry(1, 0)))
+	requireStreamError(t, receiveStream(t, receiver, second), wire.StreamErrCancelled)
 }

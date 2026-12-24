@@ -42,9 +42,26 @@ func AppendParamType(b []byte, prev, typ uint64) ([]byte, error) {
 	return AppendVarint(b, typ-prev), nil
 }
 
-// Message Parameter types used so far (T§9.19). More are added with the
-// messages that use them.
+// Message Parameter types (T§9.19, Table 14), with their value encodings.
 const (
-	ParamExpires       uint64 = 0x8 // varint, ms (T§9.19.16)
-	ParamLargestObject uint64 = 0x9 // Location (T§9.19.17)
+	ParamObjectDeliveryTimeout   uint64 = 0x02 // varint, ms (T§9.19.4)
+	ParamAuthorizationToken      uint64 = 0x03 // length-prefixed Token (T§9.19.2, T§8.9)
+	ParamRendezvousTimeout       uint64 = 0x04 // varint, ms (T§9.19.6)
+	ParamSubgroupDeliveryTimeout uint64 = 0x06 // varint, ms (T§9.19.3)
+	ParamExpires                 uint64 = 0x08 // varint, ms (T§9.19.16)
+	ParamLargestObject           uint64 = 0x09 // Location (T§9.19.17)
+	ParamFillTimeout             uint64 = 0x0A // varint, ms (T§9.19.5)
+	ParamPaused                  uint64 = 0x11 // uint8, 0 or 1 (T§9.19.18)
+	ParamSubscriberPriority      uint64 = 0x20 // uint8 (T§9.19.7)
+	ParamLocationFilter          uint64 = 0x21 // filter type and fields (T§9.19.9)
+	ParamGroupOrder              uint64 = 0x22 // uint8, 1 or 2 (T§9.19.8)
+	ParamFillParameters          uint64 = 0x23 // nested parameters (T§9.19.15)
+	ParamSubgroupFilter          uint64 = 0x25 // range filter (T§9.19.10)
+	ParamObjectIDFilter          uint64 = 0x26 // range filter (T§9.19.11)
+	ParamPriorityFilter          uint64 = 0x27 // range filter (T§9.19.12)
+	ParamObjectPropertyFilter    uint64 = 0x28 // range filter (T§9.19.13)
+	ParamTrackPropertyFilter     uint64 = 0x29 // range filter (T§9.19.14)
+	ParamNewGroupRequest         uint64 = 0x32 // varint (T§9.19.19)
+	ParamTrackNamespacePrefix    uint64 = 0x34 // Track Namespace (T§9.19.20)
+	ParamIncludeProperties       uint64 = 0x35 // uint8, 0 or 1 (T§9.19.22)
 )

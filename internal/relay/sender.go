@@ -30,10 +30,18 @@ type SenderConfig struct {
 	// parameters, T§9.19.3, T§9.19.4). Each object's own (the publisher's,
 	// track.Object.Timeouts) are combined with them (T§5.2).
 	Timeouts track.DeliveryTimeouts
+	// End is the last Location the subscription's filter includes (nil:
+	// open-ended). Objects after it aren't sent (T§3.3.1).
+	End *wire.Location
 	// Now returns the current time, on the same clock as the track's
 	// Object.Arrived; nil means time.Now.
 	Now func() time.Time
 }
+
+// ErrFilterEnded: the subscription's filter end has passed, so nothing more
+// will be sent. The subscription itself stays established: a publisher
+// doesn't end it for that (T§3.3.1).
+var ErrFilterEnded = errors.New("relay: subscription filter ended")
 
 // Sender forwards one subscription's objects from the cache to a peer:
 // subgroup-mode objects on one uni stream per (group, subgroup), and
@@ -68,6 +76,7 @@ type Sender struct {
 	scheduler *Scheduler
 	cursor    *track.Cursor
 	alias     uint64
+	end       *wire.Location
 	now       func() time.Time
 	// subscriberPriority and timeouts are the subscriber's, changed by
 	// REQUEST_UPDATE.
@@ -104,6 +113,7 @@ func NewSender(transport moqtransport.Session, scheduler *Scheduler, cursor *tra
 		scheduler: scheduler,
 		cursor:    cursor,
 		alias:     cfg.TrackAlias,
+		end:       cfg.End,
 		now:       cfg.Now,
 		streams:   make(map[subgroupKey]*subgroupStream),
 		abandoned: make(map[subgroupKey]bool),
@@ -152,12 +162,19 @@ func (s *Sender) StreamCount() uint64 { return s.opened }
 //   - the track is malformed (track.ErrMalformedTrack): open streams are
 //     reset with MALFORMED_TRACK and it returns that error. Phase 6 then
 //     ends the subscription with PUBLISH_DONE.
+//   - the filter's end passed: every stream gets a FIN and it returns
+//     ErrFilterEnded.
 //   - the session closed: it returns the error without resetting anything.
 func (s *Sender) Run(ctx context.Context) error {
 	for {
 		obj, err := s.cursor.Next(ctx)
 		if err != nil {
 			return s.exit(ctx, err)
+		}
+		if s.end != nil && s.end.Less(obj.Location) {
+			// The rest of any open subgroup is outside the subscription.
+			s.finishStreams(func(subgroupKey) bool { return true }, obj)
+			return ErrFilterEnded
 		}
 		if err := s.forward(ctx, obj); err != nil {
 			return s.exit(ctx, err)

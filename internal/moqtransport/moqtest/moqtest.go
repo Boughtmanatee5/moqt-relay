@@ -151,13 +151,8 @@ func CloseInfo(err error) (code uint64, reason string, remote, ok bool) {
 
 // StreamCode extracts the application error code from a stream reset/stop error.
 func StreamCode(err error) (uint64, bool) {
-	if se, ok := errors.AsType[*quic.StreamError](err); ok {
-		return uint64(se.ErrorCode), true
-	}
-	if se, ok := errors.AsType[*webtransport.StreamError](err); ok {
-		return uint64(se.ErrorCode), true
-	}
-	return 0, false
+	code, _, ok := moqtransport.StreamErrorCode(err)
+	return code, ok
 }
 
 func tlsConfigs(t testing.TB) (srv, cli *tls.Config) {

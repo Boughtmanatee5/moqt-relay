@@ -292,7 +292,7 @@ func (w *FetchWriter) appendRange(b []byte, entry FetchEntry) ([]byte, error) {
 
 // --- reading ---
 
-// FetchReader decodes one FETCH stream whose type (0x05) was already read.
+// FetchReader decodes one FETCH stream's entries.
 type FetchReader struct {
 	r         *bufio.Reader
 	requestID uint64
@@ -300,16 +300,25 @@ type FetchReader struct {
 	state     fetchState
 }
 
-// NewFetchReader reads FETCH_HEADER's Request ID. r must be the stream's
-// only reader. A stream that ends inside the header is TRUNCATED_OBJECT:
-// the draft names no code for a truncated header.
-func NewFetchReader(r *bufio.Reader, order GroupOrder, limits ObjectLimits) (*FetchReader, error) {
-	if !order.valid() {
-		return nil, fmt.Errorf("wire: invalid group order %d", order)
-	}
+// ReadFetchRequestID reads FETCH_HEADER's Request ID, after the stream type
+// (0x05). The receiver routes the stream by it, to the request that knows
+// the group order NewFetchReader needs. A stream that ends inside the header
+// is TRUNCATED_OBJECT: the draft names no code for a truncated header.
+func ReadFetchRequestID(r *bufio.Reader) (uint64, error) {
 	requestID, err := ReadVarint(r)
 	if err != nil {
-		return nil, dataTruncated(err)
+		return 0, dataTruncated(err)
+	}
+	return requestID, nil
+}
+
+// NewFetchReader returns a reader for the entries of the FETCH stream for
+// requestID, whose header ReadFetchRequestID has read. order is the
+// request's group order: it changes how Group ID deltas apply. r must be the
+// stream's only reader.
+func NewFetchReader(r *bufio.Reader, requestID uint64, order GroupOrder, limits ObjectLimits) (*FetchReader, error) {
+	if !order.valid() {
+		return nil, fmt.Errorf("wire: invalid group order %d", order)
 	}
 	return &FetchReader{r: r, requestID: requestID, limits: limits.withDefaults(), state: fetchState{order: order}}, nil
 }

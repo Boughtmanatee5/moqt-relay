@@ -137,6 +137,7 @@ func TestSchedulerOrder(t *testing.T) {
 		{"pub9", Priority{Subscriber: 1, Publisher: 9}},
 		{"pub2first", Priority{Subscriber: 1, Publisher: 2}},
 		{"pub2second", Priority{Subscriber: 1, Publisher: 2}},
+		{"pub2fill", Priority{Subscriber: 1, Publisher: 2, Fill: true}},
 	}
 	var done []<-chan error
 	for index, write := range writes {
@@ -147,8 +148,8 @@ func TestSchedulerOrder(t *testing.T) {
 	for _, writeDone := range done {
 		require.NoError(t, waitRun(t, writeDone))
 	}
-	assert.Equal(t, []string{"holder:1", "pub2first:1", "pub2second:1", "pub9:1", "sub5:1"}, log.snapshot(),
-		"subscriber priority, then publisher priority, then first come first served")
+	assert.Equal(t, []string{"holder:1", "pub2fill:1", "pub2first:1", "pub2second:1", "pub9:1", "sub5:1"}, log.snapshot(),
+		"subscriber priority, then publisher priority, then fill before subscription, then first come first served")
 }
 
 func TestSchedulerChunks(t *testing.T) {

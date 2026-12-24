@@ -23,6 +23,8 @@ import (
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
+	"github.com/Boughtmanatee5/moqt-relay/internal/synthetic"
+	"github.com/Boughtmanatee5/moqt-relay/internal/track"
 )
 
 const (
@@ -53,13 +55,31 @@ func run() error {
 	// Defaults fit Cloud Run, which sends SIGKILL 10 s after SIGTERM.
 	drainTimeout := flag.Duration("drain-timeout", 6*time.Second, "on shutdown, how long clients get to move after GOAWAY (also the Timeout sent in it)")
 	hardCloseTimeout := flag.Duration("hard-close-timeout", 2*time.Second, "on shutdown, how long to wait for sessions and servers after the drain before giving up")
+	counter := flag.Bool("counter", false, "publish the synthetic track moqt-relay/counter (one group per second, ten objects each), for testing with cmd/moqcli")
 	flag.Parse()
+
+	// The cache every session serves from. Nothing publishes into it yet
+	// except the synthetic counter (Phase 7 adds the media publisher).
+	cache := track.NewCache()
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Cancelled by a signal, or with a cause when a server fails.
 	ctx, cancel := context.WithCancelCause(sigCtx)
 	defer cancel(nil)
+
+	if *counter {
+		counterTrack, err := synthetic.NewCounter(cache, synthetic.CounterConfig{})
+		if err != nil {
+			return fmt.Errorf("starting the counter track: %w", err)
+		}
+		log.Printf("publishing %v", counterTrack.Track().Name())
+		go func() {
+			if err := counterTrack.Run(ctx); err != nil {
+				log.Printf("counter track: %v", err)
+			}
+		}()
+	}
 
 	tlsConf := &tls.Config{
 		NextProtos: []string{http3.NextProtoH3, Moqt23ALPN},
@@ -156,12 +176,11 @@ func run() error {
 			return
 		}
 		// Blocks for the life of the session.
-		ms := session.New(sessCtx, moqtransport.NewWebTransportSession(sess), session.Config{
-			Role: session.RoleServer, WebTransport: true, Implementation: Implementation,
-		}, newReceiver())
-		if err := tracker.run(ms); err != nil {
-			log.Printf("session %s: %v", r.RemoteAddr, err)
-		}
+		transport := moqtransport.NewWebTransportSession(sess)
+		ms := session.New(sessCtx, transport, session.Config{
+			Role: session.RoleServer, WebTransport: true, Implementation: Implementation, Logf: log.Printf,
+		}, newPeer(cache, transport))
+		_ = tracker.run(ms) // the session logs how it ended
 	})
 
 	// Bind TCP before serving anything so "port in use" fails startup directly.
@@ -198,12 +217,11 @@ func run() error {
 			})
 		case Moqt23ALPN:
 			conns.Go(func() {
-				ms := session.New(sessCtx, moqtransport.NewQUICSession(conn), session.Config{
-					Role: session.RoleServer, Implementation: Implementation,
-				}, newReceiver())
-				if err := tracker.run(ms); err != nil {
-					log.Printf("session %s: %v", conn.RemoteAddr(), err)
-				}
+				transport := moqtransport.NewQUICSession(conn)
+				ms := session.New(sessCtx, transport, session.Config{
+					Role: session.RoleServer, Implementation: Implementation, Logf: log.Printf,
+				}, newPeer(cache, transport))
+				_ = tracker.run(ms) // the session logs how it ended
 			})
 		default:
 			_ = conn.CloseWithError(0x0, "unsupported ALPN")
@@ -253,12 +271,10 @@ func run() error {
 
 // waitTimeout waits for wg until ctx is done. It reports whether wg finished.
 // On timeout the waiting goroutine is left behind; the process is exiting.
-// newReceiver returns one session's data handler. The relay subscribes to
-// nothing yet, so its Track Alias table stays empty and any data stream a
-// peer opens is stopped after the alias wait, rather than read and thrown
-// away for as long as the peer sends. Phase 6 registers aliases in it.
-func newReceiver() *relay.Receiver {
-	return relay.NewReceiver(relay.NewAliases(), relay.ReceiverConfig{})
+// newPeer returns one session's relay side: it serves SUBSCRIBEs from
+// cache and receives the peer's data.
+func newPeer(cache *track.Cache, transport moqtransport.Session) *relay.Peer {
+	return relay.NewPeer(cache, transport, relay.PeerConfig{Logf: log.Printf})
 }
 
 func waitTimeout(ctx context.Context, wg *sync.WaitGroup) bool {

@@ -3,7 +3,6 @@ package wire
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -145,115 +144,6 @@ func TestParamTypeErrors(t *testing.T) {
 		d := NewDecoder(nil)
 		assert.Zero(t, d.ParamType(5))
 		assert.ErrorIs(t, d.Err(), io.ErrUnexpectedEOF)
-	})
-}
-
-// subscribe mirrors the parts of a SUBSCRIBE (T§9.6) this test decodes, to
-// show how a message-layer decoder uses the Decoder methods.
-type subscribe struct {
-	RequestID   uint64
-	Track       FullTrackName
-	Priority    uint8
-	HasPriority bool
-	FilterType  uint64
-}
-
-func decodeSubscribe(body []byte) (*subscribe, error) {
-	d := NewDecoder(body)
-	s := &subscribe{
-		RequestID: d.Varint(),
-		Track:     d.FullTrackName(),
-	}
-	n := d.Varint()
-	var prev uint64
-	seen := map[uint64]bool{}
-	for i := uint64(0); i < n && d.Err() == nil; i++ {
-		typ := d.ParamType(prev)
-		if d.Err() != nil {
-			break
-		}
-		if seen[typ] {
-			d.Fail(&ProtocolError{ErrCodeInvalidParameter, fmt.Sprintf("duplicate parameter %#x", typ)})
-			break
-		}
-		seen[typ] = true
-		switch typ {
-		case 0x20: // SUBSCRIBER_PRIORITY, uint8 (T§9.19.7)
-			s.Priority, s.HasPriority = d.Uint8(), true
-		case 0x21: // LOCATION_FILTER (T§9.19.9); only type 0x05 (no fields) here
-			s.FilterType = d.Varint()
-		default: // can't skip: the value's length is unknown
-			d.Fail(&ProtocolError{ErrCodeInvalidParameter, fmt.Sprintf("unknown parameter %#x", typ)})
-		}
-		prev = typ
-	}
-	if err := d.Finish(); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-// The SUBSCRIBE body from the walkthrough: request 0, bbb/video,
-// SUBSCRIBER_PRIORITY=64, LOCATION_FILTER=Next Object (0x05).
-var subscribeBody = []byte{
-	0x00,                      // Request ID
-	0x01, 0x03, 'b', 'b', 'b', // Track Namespace: 1 field, "bbb"
-	0x05, 'v', 'i', 'd', 'e', 'o', // Track Name
-	0x02,       // Number of Parameters
-	0x20, 0x40, // delta 0x20 -> SUBSCRIBER_PRIORITY, uint8 64
-	0x01, 0x05, // delta 1 -> 0x21 LOCATION_FILTER, type 0x05
-}
-
-func TestDecodeSubscribeExample(t *testing.T) {
-	require.Len(t, subscribeBody, 17)
-	s, err := decodeSubscribe(subscribeBody)
-	require.NoError(t, err)
-	assert.Equal(t, uint64(0), s.RequestID)
-	assert.Equal(t, "bbb#video", s.Track.String())
-	assert.True(t, s.HasPriority)
-	assert.Equal(t, uint8(64), s.Priority)
-	assert.Equal(t, uint64(0x05), s.FilterType)
-}
-
-func TestDecodeSubscribeErrors(t *testing.T) {
-	body := func(params ...byte) []byte {
-		b := append([]byte{}, subscribeBody[:12]...) // up to and including the track name
-		return append(b, params...)
-	}
-	t.Run("unknown parameter", func(t *testing.T) {
-		_, err := decodeSubscribe(body(0x01, 0x30, 0x07))
-		requireCode(t, err, ErrCodeInvalidParameter)
-	})
-	t.Run("duplicate parameter", func(t *testing.T) {
-		_, err := decodeSubscribe(body(0x02, 0x20, 0x40, 0x00, 0x41)) // 0x20 twice (delta 0)
-		requireCode(t, err, ErrCodeInvalidParameter)
-	})
-	t.Run("missing uint8 value", func(t *testing.T) {
-		_, err := decodeSubscribe(body(0x01, 0x20))
-		assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	})
-	t.Run("trailing bytes", func(t *testing.T) {
-		_, err := decodeSubscribe(append(append([]byte{}, subscribeBody...), 0xff))
-		assert.EqualError(t, err, "wire: 1 trailing bytes")
-	})
-	t.Run("uint8 is not a vi64", func(t *testing.T) {
-		// 0xff as SUBSCRIBER_PRIORITY is 255, one byte; read as a vi64 it
-		// would be a 9-byte prefix and swallow the next parameter.
-		s, err := decodeSubscribe(body(0x02, 0x20, 0xff, 0x01, 0x05))
-		require.NoError(t, err)
-		assert.Equal(t, uint8(255), s.Priority)
-		assert.Equal(t, uint64(0x05), s.FilterType)
-	})
-}
-
-func FuzzDecodeSubscribe(f *testing.F) {
-	f.Add(subscribeBody)
-	f.Fuzz(func(t *testing.T, in []byte) {
-		s, err := decodeSubscribe(in) // must never panic
-		if err != nil {
-			return
-		}
-		require.NoError(t, s.Track.Validate())
 	})
 }
 

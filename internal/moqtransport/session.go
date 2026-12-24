@@ -39,6 +39,9 @@ type SendStream interface {
 	// return at t: the bytes written so far and an error matching
 	// os.ErrDeadlineExceeded. The stream stays usable. The zero time clears it.
 	SetWriteDeadline(t time.Time) error
+	// Context is cancelled once the send side is closed: by Close, by
+	// Reset, or by the peer's STOP_SENDING.
+	Context() context.Context
 }
 
 type Stream interface {

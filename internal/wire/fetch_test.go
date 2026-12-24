@@ -50,7 +50,7 @@ func readFetch(t testing.TB, stream []byte, order GroupOrder) (uint64, []FetchEn
 	streamType, err := ReadVarint(r)
 	require.NoError(t, err)
 	require.Equal(t, StreamTypeFetchHeader, streamType)
-	fetchReader, err := NewFetchReader(r, order, ObjectLimits{})
+	fetchReader, err := openFetchReader(r, order, ObjectLimits{})
 	require.NoError(t, err)
 	var entries []FetchEntry
 	for {
@@ -66,7 +66,7 @@ func readFetch(t testing.TB, stream []byte, order GroupOrder) (uint64, []FetchEn
 // readFetchError reads entries after FETCH_HEADER until an error.
 func readFetchError(t *testing.T, body []byte, order GroupOrder) error {
 	t.Helper()
-	fetchReader, err := NewFetchReader(reader(append([]byte{0x01}, body...)), order, ObjectLimits{})
+	fetchReader, err := openFetchReader(reader(append([]byte{0x01}, body...)), order, ObjectLimits{})
 	require.NoError(t, err)
 	for {
 		if _, err := fetchReader.Next(); err != nil {
@@ -124,7 +124,7 @@ func TestFetchDeltaRules(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fetchReader, err := NewFetchReader(reader(append(append([]byte{0x01}, first...), tc.next...)), tc.order, ObjectLimits{})
+			fetchReader, err := openFetchReader(reader(append(append([]byte{0x01}, first...), tc.next...)), tc.order, ObjectLimits{})
 			require.NoError(t, err)
 			_, err = fetchReader.Next()
 			require.NoError(t, err)
@@ -193,7 +193,7 @@ func TestFetchAfterEndOfGroup(t *testing.T) {
 		0x80, 0x80, // End of Group
 		0x08, 0x00, 0x01, 'b', // Group ID Delta 0, no Object ID Delta
 	}
-	fetchReader, err := NewFetchReader(reader(append([]byte{0x01}, body...)), GroupOrderAscending, ObjectLimits{})
+	fetchReader, err := openFetchReader(reader(append([]byte{0x01}, body...)), GroupOrderAscending, ObjectLimits{})
 	require.NoError(t, err)
 	var last FetchEntry
 	for range 3 {
@@ -248,13 +248,13 @@ func TestFetchReadErrors(t *testing.T) {
 }
 
 func TestFetchStreamEnds(t *testing.T) {
-	_, err := NewFetchReader(reader(nil), GroupOrderAscending, ObjectLimits{})
+	_, err := openFetchReader(reader(nil), GroupOrderAscending, ObjectLimits{})
 	requireCode(t, err, ErrCodeTruncatedObject) // inside FETCH_HEADER: the draft names no code
 
 	stream := writeFetch(t, 1, GroupOrderAscending, fetchObject(0, 0, 0, 1, "a"))
 	reset := errors.New("stream reset")
 	r := bufio.NewReader(io.MultiReader(bytes.NewReader(stream[1:]), iotest.ErrReader(reset)))
-	fetchReader, err := NewFetchReader(r, GroupOrderAscending, ObjectLimits{})
+	fetchReader, err := openFetchReader(r, GroupOrderAscending, ObjectLimits{})
 	require.NoError(t, err)
 	_, err = fetchReader.Next()
 	require.NoError(t, err)
@@ -316,7 +316,7 @@ func FuzzFetchReader(f *testing.F) {
 			order = GroupOrderDescending
 		}
 		limits := ObjectLimits{MaxPayload: 1 << 16, MaxProperties: 1 << 12}
-		fetchReader, err := NewFetchReader(reader(stream), order, limits) // must never panic
+		fetchReader, err := openFetchReader(reader(stream), order, limits) // must never panic
 		if err != nil {
 			return
 		}
@@ -364,4 +364,14 @@ func normalizeFetch(entries []FetchEntry) []FetchEntry {
 		normalized[i] = entry
 	}
 	return normalized
+}
+
+// openFetchReader reads a FETCH stream's Request ID (its type already read)
+// and returns a reader for its entries.
+func openFetchReader(r *bufio.Reader, order GroupOrder, limits ObjectLimits) (*FetchReader, error) {
+	requestID, err := ReadFetchRequestID(r)
+	if err != nil {
+		return nil, err
+	}
+	return NewFetchReader(r, requestID, order, limits)
 }

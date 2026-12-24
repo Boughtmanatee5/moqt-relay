@@ -34,6 +34,9 @@ type Config struct {
 	// MaxPendingRequests is how many request streams are held until SETUP
 	// completes; 0 means 16.
 	MaxPendingRequests int
+	// Logf logs the session's lifecycle: connected, the peer's SETUP, and
+	// closed (with how long it lasted). nil logs nothing.
+	Logf func(format string, args ...any)
 }
 
 const (
@@ -51,6 +54,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxPendingRequests == 0 {
 		c.MaxPendingRequests = defaultMaxPendingRequests
+	}
+	if c.Logf == nil {
+		c.Logf = func(string, ...any) {}
 	}
 	return c
 }

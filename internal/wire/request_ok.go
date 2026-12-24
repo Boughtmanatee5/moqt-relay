@@ -32,30 +32,66 @@ func (m *RequestOK) AppendBody(b []byte) ([]byte, error) {
 	if _, err := m.Properties(); err != nil {
 		return b, fmt.Errorf("wire: invalid Track Properties: %w", err)
 	}
-	orig := b
-	n := 0
-	if m.HasExpires {
-		n++
-	}
-	if m.HasLargestObject {
-		n++
-	}
-	b = AppendVarint(b, uint64(n))
-	var prev uint64
-	var err error
-	if m.HasExpires {
-		if b, err = AppendParamType(b, prev, ParamExpires); err != nil {
-			return orig, err
-		}
-		b, prev = AppendVarint(b, m.Expires), ParamExpires
-	}
-	if m.HasLargestObject {
-		if b, err = AppendParamType(b, prev, ParamLargestObject); err != nil {
-			return orig, err
-		}
-		b = AppendLocation(b, m.LargestObject)
-	}
+	b = appendReplyParams(b, replyParams{m.Expires, m.HasExpires, m.LargestObject, m.HasLargestObject})
 	return append(b, m.TrackProperties...), nil
+}
+
+// replyParams are the parameters a success reply may carry: EXPIRES and
+// LARGEST_OBJECT (REQUEST_OK, SUBSCRIBE_OK; T§9.3, T§9.7).
+type replyParams struct {
+	expires          uint64
+	hasExpires       bool
+	largestObject    Location
+	hasLargestObject bool
+}
+
+func appendReplyParams(b []byte, params replyParams) []byte {
+	count := 0
+	if params.hasExpires {
+		count++
+	}
+	if params.hasLargestObject {
+		count++
+	}
+	b = AppendVarint(b, uint64(count))
+	var prev uint64
+	if params.hasExpires {
+		b = AppendVarint(b, ParamExpires-prev)
+		b, prev = AppendVarint(b, params.expires), ParamExpires
+	}
+	if params.hasLargestObject {
+		b = AppendVarint(b, ParamLargestObject-prev)
+		b = AppendLocation(b, params.largestObject)
+	}
+	return b
+}
+
+// decodeReplyParams reads a reply's parameters; any other parameter, or a
+// repeat, is INVALID_PARAMETER.
+func decodeReplyParams(d *Decoder, message string) replyParams {
+	var params replyParams
+	count := d.Varint()
+	var prev uint64
+	for index := uint64(0); index < count && d.Err() == nil; index++ {
+		typ := d.ParamType(prev)
+		if d.Err() != nil {
+			break
+		}
+		if index > 0 && typ == prev {
+			d.Fail(&ProtocolError{ErrCodeInvalidParameter, fmt.Sprintf("duplicate parameter %#x", typ)})
+			break
+		}
+		switch typ {
+		case ParamExpires:
+			params.expires, params.hasExpires = d.Varint(), true
+		case ParamLargestObject:
+			params.largestObject, params.hasLargestObject = d.Location(), true
+		default:
+			d.Fail(&ProtocolError{ErrCodeInvalidParameter, fmt.Sprintf("parameter %#x not allowed in %s", typ, message)})
+		}
+		prev = typ
+	}
+	return params
 }
 
 // DecodeRequestOK decodes a REQUEST_OK body. It checks the parameters and
@@ -63,28 +99,9 @@ func (m *RequestOK) AppendBody(b []byte) ([]byte, error) {
 // being answered is checked by Validate.
 func DecodeRequestOK(body []byte) (*RequestOK, error) {
 	d := NewDecoder(body)
-	m := &RequestOK{}
-	n := d.Varint()
-	var prev uint64
-	for i := uint64(0); i < n && d.Err() == nil; i++ {
-		typ := d.ParamType(prev)
-		if d.Err() != nil {
-			break
-		}
-		if i > 0 && typ == prev {
-			d.Fail(&ProtocolError{ErrCodeInvalidParameter, fmt.Sprintf("duplicate parameter %#x", typ)})
-			break
-		}
-		switch typ {
-		case ParamExpires:
-			m.Expires, m.HasExpires = d.Varint(), true
-		case ParamLargestObject:
-			m.LargestObject, m.HasLargestObject = d.Location(), true
-		default:
-			d.Fail(&ProtocolError{ErrCodeInvalidParameter, fmt.Sprintf("parameter %#x not allowed in REQUEST_OK", typ)})
-		}
-		prev = typ
-	}
+	params := decodeReplyParams(d, "REQUEST_OK")
+	m := &RequestOK{Expires: params.expires, HasExpires: params.hasExpires,
+		LargestObject: params.largestObject, HasLargestObject: params.hasLargestObject}
 	tp := d.Bytes(uint64(d.Remaining()))
 	if err := d.Finish(); err != nil {
 		return nil, MessageError(err)

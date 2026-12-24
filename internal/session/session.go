@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,10 +37,11 @@ const (
 type Session struct {
 	cfg       Config
 	transport moqtransport.Session
-	data      DataHandler     // nil: data streams are discarded
+	handler   Handler         // nil: data discarded, requests refused
 	parent    context.Context // relay context: tells a shutdown apart from other closes
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
+	started   time.Time      // when New was called, for the close log
 	done      chan struct{}  // closed once the watcher has finished
 	handlers  sync.WaitGroup // every goroutine the session starts
 
@@ -61,14 +61,15 @@ type Session struct {
 	goawayURI     string        // written before goawayReq is closed
 	goawayTimeout time.Duration // written before goawayReq is closed
 	goingAway     atomic.Bool   // our GOAWAY is sent: new requests are refused
-	open          atomic.Int32  // requests in progress (Phase 6: live subscriptions)
+	open          atomic.Int32  // peer requests being served (live subscriptions)
+	nextOwnID     atomic.Uint64 // how many Request IDs we have used (see OpenRequest)
 }
 
-// DataHandler receives a session's data streams and datagrams (T§11). Its
-// errors follow the session's policy: a *StreamError stops just that
-// stream; any other error ends the session, a *wire.ProtocolError with its
-// own code.
-type DataHandler interface {
+// Handler is the relay side of a session: it receives the peer's data
+// streams, datagrams and requests. Its errors follow the session's policy:
+// a *StreamError fails just that stream; any other error ends the session,
+// a *wire.ProtocolError with its own code.
+type Handler interface {
 	// HandleDataStream takes over a subgroup or FETCH stream whose type was
 	// already read; r is the stream's only reader. It runs on the stream's
 	// own goroutine and must read the stream promptly or stop it
@@ -77,25 +78,34 @@ type DataHandler interface {
 	// HandleDatagram handles one datagram, on the session's single datagram
 	// goroutine. It should not block.
 	HandleDatagram(ctx context.Context, datagram []byte) error
+	// HandleRequest serves one request from the peer, on that request's
+	// stream goroutine, for as long as the request lives: for a
+	// subscription, until it ends. The session has already checked the
+	// Request ID and waited for SETUP. While it runs the request counts as
+	// open, which the drain's GOAWAY_TIMEOUT check uses. ctx is the
+	// session's.
+	HandleRequest(ctx context.Context, req *Request) error
 }
 
 // New creates a session over t and starts its watcher. The watcher is the
 // only caller of t.CloseWithError: it closes the transport when parent or the
 // session is cancelled, and cancels the session when the transport closes.
 //
-// data receives the peer's data streams and datagrams. It holds this
-// session's own state (its Track Aliases), so every session needs its own;
-// that is why it isn't part of cfg, which may be shared. With nil, data
-// streams are read and discarded, and datagrams aren't read.
-func New(parent context.Context, t moqtransport.Session, cfg Config, data DataHandler) *Session {
+// handler serves the peer's data and requests. It holds this session's own
+// state (its Track Aliases, its subscriptions), so every session needs its
+// own; that is why it isn't part of cfg, which may be shared. With nil,
+// data streams are read and discarded, datagrams aren't read, and requests
+// are refused with NOT_SUPPORTED.
+func New(parent context.Context, t moqtransport.Session, cfg Config, handler Handler) *Session {
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &Session{
 		cfg:       cfg.withDefaults(),
 		transport: t,
-		data:      data,
+		handler:   handler,
 		parent:    parent,
 		ctx:       ctx,
 		cancel:    cancel,
+		started:   time.Now(),
 		done:      make(chan struct{}),
 		setupDone: make(chan struct{}),
 		peerIDs:   newRequestIDs(cfg.Role == RoleServer), // a server's peer is a client
@@ -150,14 +160,17 @@ func (s *Session) watch() {
 			ce = &CloseError{Code: wire.ErrCodeInternalError, Reason: ce.Reason}
 			_ = s.transport.CloseWithError(uint64(ce.Code), ce.Reason)
 		}
-		log.Printf("session %s closed locally: %v (transport err: %v)", remote, ce, err)
+		s.cfg.Logf("session %s closed locally after %s: %v (transport err: %v)", remote, s.lifetime(), ce, err)
 	case <-s.transport.Context().Done():
 		// Closed by the peer or the network. Cancel so work under s.ctx stops.
 		cause := context.Cause(s.transport.Context())
 		s.cancel(cause)
-		log.Printf("session %s closed by transport: %v", remote, cause)
+		s.cfg.Logf("session %s closed by transport after %s: %v", remote, s.lifetime(), cause)
 	}
 }
+
+// lifetime is how long the session has existed, for the logs.
+func (s *Session) lifetime() time.Duration { return time.Since(s.started).Round(time.Millisecond) }
 
 // closeError turns the session context's cause into what goes on the wire.
 func (s *Session) closeError() *CloseError {
@@ -184,12 +197,21 @@ func (s *Session) CloseWithError(code wire.SessionErrorCode, reason string) {
 // Run starts the session's goroutines, then waits until the session has
 // ended and every goroutine has returned. It returns the reason it ended.
 func (s *Session) Run() error {
+	transport := "quic"
+	if s.cfg.WebTransport {
+		transport = "webtransport"
+	}
+	if s.cfg.Role == RoleServer {
+		s.cfg.Logf("session %s connected over %s", s.transport.RemoteAddr(), transport)
+	} else {
+		s.cfg.Logf("session %s opened to the server over %s", s.transport.RemoteAddr(), transport)
+	}
 	s.goSession(s.acceptUniLoop) // started first so the peer's SETUP isn't missed
 	s.goSession(s.acceptBidiLoop)
 	s.goSession(s.sendSetup)
 	s.goSession(s.setupTimer)
 	s.goSession(s.drainLoop)
-	if s.data != nil {
+	if s.handler != nil {
 		s.goSession(s.receiveDatagrams)
 	}
 
@@ -267,7 +289,7 @@ func (s *Session) receiveDatagrams() error {
 		if err != nil {
 			return fmt.Errorf("receiving datagram: %w", err)
 		}
-		if err := s.data.HandleDatagram(s.ctx, datagram); err != nil {
+		if err := s.handler.HandleDatagram(s.ctx, datagram); err != nil {
 			return err
 		}
 	}
@@ -311,6 +333,32 @@ func (s *Session) setupTimer() error {
 	case <-t.C:
 		return &wire.ProtocolError{Code: wire.ErrCodeControlMessageTimeout, Reason: "no SETUP from peer"}
 	}
+}
+
+// --- our own requests ---
+
+// OpenRequest opens a request stream for a request of ours, once SETUP is
+// done, with our next Request ID: clients use even IDs, servers odd ones,
+// each once (T§6.4.2.1). The caller sends the request with that ID.
+func (s *Session) OpenRequest(ctx context.Context) (*RequestStream, error) {
+	select {
+	case <-s.setupDone:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.ctx.Done():
+		return nil, context.Cause(s.ctx)
+	}
+	stream, err := s.transport.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stream.SetPriority(priorityRequest, true)
+	parity := uint64(1) // a server's
+	if s.cfg.Role == RoleClient {
+		parity = 0
+	}
+	id := (s.nextOwnID.Add(1)-1)*2 + parity
+	return &RequestStream{session: s, stream: stream, reader: bufio.NewReader(stream), id: id}, nil
 }
 
 // --- GOAWAY and draining (T§6.6.1, T§9.2) ---
@@ -386,14 +434,14 @@ func (s *Session) handleUni(str moqtransport.ReceiveStream) error {
 	switch {
 	case streamType == wire.MsgSetup:
 		return s.readControlStream(r)
-	case streamType == wire.StreamTypePadding || (wire.IsDataStreamType(streamType) && s.data == nil):
+	case streamType == wire.StreamTypePadding || (wire.IsDataStreamType(streamType) && s.handler == nil):
 		// Padding is discarded (T§11.5.1), as is all data without a handler.
 		if _, err := io.Copy(io.Discard, r); err != nil {
 			return &StreamError{Code: wire.StreamErrInternalError, Reason: err.Error()}
 		}
 		return nil
 	case wire.IsDataStreamType(streamType):
-		return s.data.HandleDataStream(s.ctx, streamType, r, str)
+		return s.handler.HandleDataStream(s.ctx, streamType, r, str)
 	default:
 		return &wire.ProtocolError{Code: wire.ErrCodeInvalidStreamHeader, Reason: fmt.Sprintf("stream type %#x", streamType)}
 	}
@@ -419,6 +467,8 @@ func (s *Session) readControlStream(r *bufio.Reader) error {
 	}
 	s.peer = peer
 	close(s.setupDone)
+	s.cfg.Logf("session %s SETUP: implementation=%q max_control_message_size=%d max_request_updates=%d",
+		s.transport.RemoteAddr(), peer.Implementation, peer.MaxControlMessageSize, peer.MaxRequestUpdates)
 
 	// After SETUP, only one GOAWAY may appear on the control stream (T§9.2).
 	seenGoaway := false
@@ -509,7 +559,8 @@ func (s *Session) handleBidi(str moqtransport.Stream) error {
 	// connection flow-control credit, and enough of them could stop the
 	// peer's SETUP from arriving at all (T§3.1.3.1, T§15.5). Memory is
 	// bounded by MaxPendingRequests × MaxControlMessageSize.
-	typ, body, err := wire.ReadMessage(bufio.NewReader(str), s.cfg.MaxControlMessageSize)
+	reader := bufio.NewReader(str) // the stream's only reader from here on
+	typ, body, err := wire.ReadMessage(reader, s.cfg.MaxControlMessageSize)
 	if err != nil {
 		return firstMessageErr(err)
 	}
@@ -519,7 +570,7 @@ func (s *Session) handleBidi(str moqtransport.Stream) error {
 		return nil // the session is ending; nothing to do
 	}
 	release()
-	return s.handleRequest(str, typ, body)
+	return s.handleRequest(&RequestStream{session: s, stream: str, reader: reader}, typ, body)
 }
 
 // firstMessageErr maps an error reading a request stream's first message.
@@ -536,11 +587,10 @@ func firstMessageErr(err error) error {
 }
 
 // handleRequest checks that a request stream's first message can start a
-// request and that its Request ID is valid (T§6.4.2). No request type is
-// supported yet, so every valid request is rejected with NOT_SUPPORTED, or
-// GOING_AWAY once our GOAWAY is sent. Phase 6 decodes the full message and
-// dispatches it.
-func (s *Session) handleRequest(str moqtransport.Stream, typ uint64, body []byte) error {
+// request and that its Request ID is valid (T§6.4.2), then hands it to the
+// handler. Once our GOAWAY is sent, requests are refused with GOING_AWAY;
+// without a handler, with NOT_SUPPORTED.
+func (s *Session) handleRequest(stream *RequestStream, typ uint64, body []byte) error {
 	if !wire.IsRequestStart(typ) {
 		return &wire.ProtocolError{Code: wire.ErrCodeUnexpectedMessage, Reason: fmt.Sprintf("message %#x can't start a request", typ)}
 	}
@@ -551,20 +601,15 @@ func (s *Session) handleRequest(str moqtransport.Stream, typ uint64, body []byte
 	if err := s.peerIDs.use(id); err != nil {
 		return err
 	}
+	stream.id = id
 	if s.goingAway.Load() {
 		// Retry 0: the request belongs on the new session, not here (T§9.2).
-		return s.reject(str, wire.ReqErrGoingAway, "going away")
+		return stream.Reject(wire.ReqErrGoingAway, "going away")
 	}
-	return s.reject(str, wire.ReqErrNotSupported, "not supported yet")
-}
-
-// reject answers a request with REQUEST_ERROR and FIN (T§6.4.2.3). It must
-// only be called after SETUP, since it uses the peer's MAX_CONTROL_MESSAGE_SIZE.
-func (s *Session) reject(str moqtransport.Stream, code wire.RequestErrorCode, reason string) error {
-	m := &wire.RequestError{Code: code, Reason: reason} // Retry Interval 0: don't retry
-	if err := wire.SendMessage(str, m, s.peer.MaxControlMessageSize); err != nil {
-		return &StreamError{Code: wire.StreamErrInternalError, Reason: err.Error()}
+	if s.handler == nil {
+		return stream.Reject(wire.ReqErrNotSupported, "not supported yet")
 	}
-	_ = str.Close() // best effort: if the FIN fails the stream is already gone
-	return nil
+	s.open.Add(1)
+	defer s.open.Add(-1)
+	return s.handler.HandleRequest(s.ctx, &Request{ID: id, Type: typ, Body: body, Stream: stream})
 }

@@ -210,7 +210,8 @@
     const MSG_REQUEST_ERROR = 0x05n;
     const REQUEST_ERROR_NAMES = {
       0x0n: "INTERNAL_ERROR", 0x1n: "UNAUTHORIZED", 0x2n: "TIMEOUT", 0x3n: "NOT_SUPPORTED",
-      0x6n: "GOING_AWAY", 0x9n: "EXCESSIVE_LOAD", 0x10n: "DOES_NOT_EXIST",
+      0x6n: "GOING_AWAY", 0x9n: "EXCESSIVE_LOAD", 0x10n: "DOES_NOT_EXIST", 0x11n: "INVALID_RANGE",
+      0x36n: "INVALID_FILTER",
     };
 
     // encodeSubscribe builds SUBSCRIBE (§9.7) for bbb/video, the same bytes as
@@ -291,7 +292,9 @@
         log("sent SUBSCRIBE bbb/video (request 0)");
         const rej = await withTimeout(subscribeRejected(wt), 5000, "SUBSCRIBE");
         log(`REQUEST_ERROR: ${rej.name} (0x${rej.code.toString(16)}), retry ${rej.retry}, "${rej.reason}", then FIN`);
-        if (rej.name !== "NOT_SUPPORTED") throw new Error(`expected NOT_SUPPORTED, got ${rej.name}`);
+        // The relay serves SUBSCRIBE now (Phase 6), but bbb/video isn't
+        // published until Phase 7, so it isn't in the cache yet.
+        if (rej.name !== "DOES_NOT_EXIST") throw new Error(`expected DOES_NOT_EXIST, got ${rej.name}`);
         setStatus(true, "SETUP + Request OK");
 
         if (hold) {

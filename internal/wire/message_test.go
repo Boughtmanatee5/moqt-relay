@@ -49,10 +49,10 @@ func TestReadMessageEndToEnd(t *testing.T) {
 	require.True(t, IsRequestStart(typ))
 	require.Equal(t, MsgSubscribe, typ)
 
-	s, err := decodeSubscribe(body)
-	require.NoError(t, MessageError(err))
+	s, err := DecodeSubscribe(body)
+	require.NoError(t, err)
 	assert.Equal(t, "bbb#video", s.Track.String())
-	assert.Equal(t, uint8(64), s.Priority)
+	assert.Equal(t, uint8(64), s.Params.SubscriberPriority)
 }
 
 func TestReadMessageSequence(t *testing.T) {
@@ -164,13 +164,13 @@ func TestMessageError(t *testing.T) {
 	d.Varint()
 	requireCode(t, MessageError(d.Finish()), ErrCodeMalformedMessage) // trailing bytes
 
-	// Through the example decoder: truncated, unknown parameter, trailing.
-	_, err := decodeSubscribe(subscribeBody[:5])
-	requireCode(t, MessageError(err), ErrCodeMalformedMessage)
-	_, err = decodeSubscribe(append(append([]byte{}, subscribeBody[:12]...), 0x01, 0x30, 0x07))
-	requireCode(t, MessageError(err), ErrCodeInvalidParameter)
-	_, err = decodeSubscribe(append(append([]byte{}, subscribeBody...), 0xff))
-	requireCode(t, MessageError(err), ErrCodeMalformedMessage)
+	// Through a message decoder: truncated, unknown parameter, trailing.
+	_, err := DecodeSubscribe(subscribeBody[:5])
+	requireCode(t, err, ErrCodeMalformedMessage)
+	_, err = DecodeSubscribe(append(append([]byte{}, subscribeBody[:12]...), 0x01, 0x30, 0x07))
+	requireCode(t, err, ErrCodeInvalidParameter)
+	_, err = DecodeSubscribe(append(append([]byte{}, subscribeBody...), 0xff))
+	requireCode(t, err, ErrCodeMalformedMessage)
 }
 
 func TestIsRequestStart(t *testing.T) {
