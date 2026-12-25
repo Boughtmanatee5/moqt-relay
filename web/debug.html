@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MOQT debug</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #1f2328; }
+    h1 { font-size: 1.4rem; margin: 0 0 .5rem; }
+    h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
+    h3 { font-size: 1rem; margin: 1rem 0 .3rem; }
+    #status { font-weight: 600; }
+    .ok { color: #1a7f37; } .fail { color: #cf222e; } .muted { color: #656d76; }
+    pre, .mono, table { font-family: ui-monospace, monospace; font-size: .85rem; }
+    pre { background: #f6f8fa; padding: .75rem; overflow: auto; max-height: 28rem; margin: .3rem 0; }
+    table { border-collapse: collapse; margin: .3rem 0; }
+    th, td { text-align: right; padding: .15rem .6rem; border-bottom: 1px solid #d8dee4; white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; }
+    .track { border: 1px solid #d8dee4; border-radius: 6px; padding: .5rem 1rem; margin: .5rem 0; }
+    #log { max-height: 16rem; }
+    button { font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <h1>MOQT debug</h1>
+  <div><span id="status">Connecting…</span> <button id="stop">Stop</button></div>
+  <div class="muted mono" id="target"></div>
+
+  <h2>Connection</h2>
+  <pre id="connection">…</pre>
+
+  <h2>Catalog</h2>
+  <div class="mono" id="catalog-subscription">…</div>
+  <div class="mono" id="catalog-checks"></div>
+  <pre id="catalog-json">(waiting for the catalog)</pre>
+
+  <h2>Media</h2>
+  <div id="media"><span class="muted">Starts once the catalog arrives.</span></div>
+
+  <h2>Log</h2>
+  <pre id="log"></pre>
+
+  <script type="module">
+    // The player's startup path against the relay, step by step: connect,
+    // SETUP, SUBSCRIBE catalog with a fill of the current group, read the
+    // catalog from the fill stream, then subscribe to each LOC track it lists
+    // the same way and show what arrives per group. ?relay=host:port (default:
+    // the page's own host, where the relay serves web/), ?namespace=bbb.
+    import {
+      Session, FILTER, MSG_NAMES, STATUS, parseLOCObject, parseLOCTrack, describeAVCC, describeASC,
+      validateCatalog, decodeKVPs, describeKVPs, fromUtf8,
+    } from "./moqt.js";
+
+    const params = new URLSearchParams(location.search);
+    const relay = params.get("relay") || location.host || "localhost:4443";
+    const namespace = (params.get("namespace") || "bbb").split("/");
+    const $ = (id) => document.getElementById(id);
+    const subscriptions = [];
+    let session;
+
+    // --- output ---
+
+    const logLines = [];
+    function log(line) {
+      const stamp = (performance.now() / 1000).toFixed(3).padStart(8);
+      logLines.push(`${stamp}s ${line}`);
+      if (logLines.length > 300) logLines.shift();
+      $("log").textContent = logLines.join("\n");
+    }
+    function setStatus(ok, text) {
+      $("status").textContent = text;
+      $("status").className = ok ? "ok" : "fail";
+    }
+    const nowMs = () => performance.timeOrigin + performance.now();
+    const ms = (value) => `${value.toFixed(1)}ms`;
+    const formatLocation = (group, object) => `{${group},${object}}`;
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+    // check renders "✓ text" or "✗ text".
+    function check(ok, text) { return element("div", `${ok ? "✓" : "✗"} ${text}`, ok ? "ok" : "fail"); }
+
+    // --- the catalog ---
+
+    let catalog = null; // the latest independent catalog
+    let mediaStarted = false;
+
+    function showCatalog(group, object, payload, source) {
+      if (object > 0n) { log(`catalog delta at ${formatLocation(group, object)} (${source}): not applied`); return; }
+      let parsed;
+      try { parsed = JSON.parse(fromUtf8(payload)); } catch (err) {
+        $("catalog-checks").replaceChildren(check(false, `catalog ${formatLocation(group, object)} isn't JSON: ${err.message}`));
+        return;
+      }
+      catalog = parsed;
+      const problems = validateCatalog(parsed);
+      const checks = [
+        check(parsed.version === "draft-02", `version ${JSON.stringify(parsed.version)}`),
+        check(problems.length === 0, problems.length ? `problems: ${problems.join("; ")}` : "required fields (MSF Table 6) present, every initRef resolves"),
+      ];
+      if (parsed.generatedAt) checks.push(element("div", `generatedAt ${new Date(parsed.generatedAt).toISOString()} (${((nowMs() - parsed.generatedAt) / 1000).toFixed(1)} s ago)`));
+      checks.push(element("div", `from ${source}, group ${group}, ${payload.length} bytes, received ${new Date().toLocaleTimeString()}`, "muted"));
+      $("catalog-checks").replaceChildren(...checks);
+      $("catalog-json").textContent = JSON.stringify(parsed, null, 2);
+      log(`catalog ${formatLocation(group, object)} from ${source}: ${problems.length ? "INVALID" : "valid"}, ${(parsed.tracks || []).length} tracks`);
+      if (!mediaStarted && problems.length === 0) { mediaStarted = true; startMedia(parsed); }
+    }
+
+    async function subscribeCatalog() {
+      const fill = { onEntry: (entry) => {
+        if (entry.kind === "object") showCatalog(entry.location.group, entry.location.object, entry.payload, "the fill");
+        else log(`catalog fill: ${entry.kind}${entry.range ? ` ${entry.range}` : ""}`);
+      }, onEnd: () => log("catalog fill: FIN"), keepPayloads: true };
+      const live = {
+        keepPayloads: true,
+        onStream: (header) => log(`catalog stream: group ${header.group}`),
+        onObject: (header, obj) => {
+          if (obj.status === STATUS.NORMAL) showCatalog(header.group, obj.objectId, obj.payload, "a live group");
+        },
+        onMessage: ({ type }) => log(`catalog request stream: ${MSG_NAMES[type] || `0x${type.toString(16)}`}`),
+      };
+      const subscription = await session.subscribe(namespace, "catalog",
+        { priority: 0, filter: { type: FILTER.NEXT_OBJECT }, fill: { filter: { type: FILTER.RELATIVE_START, startGroup: 1n } } }, live, fill);
+      subscriptions.push(subscription);
+      const reply = subscription.reply;
+      $("catalog-subscription").textContent = `SUBSCRIBE ${namespace.join("/")}/catalog (Next Object + fill Relative Start 1): ` +
+        `track alias ${reply.alias}, largest object ${reply.largest ? formatLocation(reply.largest.group, reply.largest.object) : "none"}, ` +
+        `track properties: ${describeKVPs(decodeKVPs(reply.trackProperties))}`;
+    }
+
+    // --- media tracks ---
+
+    function startMedia(catalogObject) {
+      const container = $("media");
+      container.replaceChildren();
+      for (const track of catalogObject.tracks || []) {
+        if (track.packaging !== "loc") continue;
+        const trackNamespace = track.namespace ? track.namespace.split("/") : namespace;
+        const view = new TrackView(container, trackNamespace, track);
+        view.start().catch((err) => view.failed(err));
+      }
+    }
+
+    // TrackView subscribes to one LOC track and shows its groups.
+    class TrackView {
+      constructor(container, trackNamespace, track) {
+        Object.assign(this, { trackNamespace, track });
+        this.groups = new Map(); // group (BigInt) → stats
+        this.totals = { objects: 0, bytes: 0, streams: 0, fillObjects: 0 };
+        this.root = element("div", undefined, "track");
+        this.root.append(element("h3", `${trackNamespace.join("/")}/${track.name} (${track.role}, ${track.codec})`));
+        this.reply = element("div", "subscribing…", "mono");
+        this.checks = element("div", undefined, "mono");
+        this.summary = element("div", undefined, "mono muted");
+        this.table = element("table");
+        this.root.append(this.reply, this.checks, this.summary, this.table);
+        container.append(this.root);
+        this.renderPending = false;
+      }
+
+      async start() {
+        // Audio above video, as a player does: the last thing to stall.
+        const priority = this.track.role === "audio" ? 96 : 128;
+        const live = {
+          onStream: () => { this.totals.streams++; },
+          onObject: (header, obj) => this.object(header.group, obj.objectId, obj, false),
+          onMessage: ({ type, body }) => log(`${this.track.name} request stream: ${MSG_NAMES[type] || `0x${type.toString(16)}`}`),
+        };
+        const fill = {
+          onEntry: (entry) => {
+            if (entry.kind === "object") this.object(entry.location.group, entry.location.object, entry, true);
+            else if (entry.kind === "endOfGroup" && this.lastFillGroup !== undefined) this.groupStats(this.lastFillGroup, true).endOfGroup = true;
+            else if (entry.kind === "endOfRange") log(`${this.track.name} fill: ${entry.range} up to ${formatLocation(entry.location.group, entry.location.object)}`);
+            this.render();
+          },
+          onEnd: () => log(`${this.track.name} fill: FIN`),
+        };
+        const subscription = await session.subscribe(this.trackNamespace, this.track.name,
+          { priority, filter: { type: FILTER.NEXT_OBJECT }, fill: { filter: { type: FILTER.RELATIVE_START, startGroup: 1n } } }, live, fill);
+        subscriptions.push(subscription);
+        const reply = subscription.reply;
+        this.reply.textContent = `track alias ${reply.alias}, largest object ${reply.largest ? formatLocation(reply.largest.group, reply.largest.object) : "none"}, ` +
+          `priority ${priority}, track properties: ${describeKVPs(decodeKVPs(reply.trackProperties))}`;
+        this.checkProperties(parseLOCTrack(reply.trackProperties));
+        log(`subscribed to ${this.track.name}: alias ${reply.alias}`);
+      }
+
+      // checkProperties compares the decoder configs in SUBSCRIBE_OK with the catalog.
+      checkProperties(properties) {
+        const lines = [];
+        if (this.track.role === "video") {
+          if (!properties.videoConfig) lines.push(check(false, "no VIDEO_CONFIG track property"));
+          else {
+            const avcc = describeAVCC(properties.videoConfig);
+            lines.push(check(!avcc.error && avcc.codec === this.track.codec,
+              avcc.error ? `VIDEO_CONFIG: ${avcc.error}` : `VIDEO_CONFIG avcC says ${avcc.codec}; the catalog says ${this.track.codec}`));
+          }
+        } else if (this.track.role === "audio") {
+          if (!properties.audioConfig) lines.push(check(false, "no AUDIO_CONFIG track property"));
+          else {
+            const asc = describeASC(properties.audioConfig);
+            const matches = !asc.error && asc.codec === this.track.codec && asc.samplerate === this.track.samplerate && String(asc.channels) === this.track.channelConfig;
+            lines.push(check(matches, asc.error ? `AUDIO_CONFIG: ${asc.error}`
+              : `AUDIO_CONFIG says ${asc.name} (${asc.codec}) ${asc.samplerate} Hz ${asc.channels} ch; the catalog says ${this.track.codec} ${this.track.samplerate} Hz ${this.track.channelConfig} ch`));
+          }
+        }
+        const initData = (catalog.initDataList || []).find((entry) => entry.id === this.track.initRef);
+        if (initData) lines.push(element("div", `initRef "${this.track.initRef}" → ${initData.type} ${initData.data}`, "muted"));
+        this.checks.replaceChildren(...lines);
+      }
+
+      groupStats(group, fill) {
+        let stats = this.groups.get(group);
+        if (!stats) {
+          stats = { group, fill, objects: 0, bytes: 0, first: null, last: null, keys: [], minLatency: null, maxLatency: null,
+            firstArrival: null, lastArrival: null, endOfGroup: false };
+          this.groups.set(group, stats);
+          if (this.groups.size > 30) this.groups.delete(this.groups.keys().next().value); // keep the newest
+        }
+        return stats;
+      }
+
+      object(group, objectId, obj, fill) {
+        const stats = this.groupStats(group, fill);
+        if (fill) this.lastFillGroup = group;
+        if (obj.status !== undefined && obj.status !== STATUS.NORMAL) {
+          if (obj.status === STATUS.END_OF_GROUP) stats.endOfGroup = true;
+          this.render();
+          return;
+        }
+        const arrival = nowMs();
+        const loc = parseLOCObject(obj.properties);
+        stats.objects++; stats.bytes += obj.size;
+        if (stats.first === null || objectId < stats.first) stats.first = objectId;
+        if (stats.last === null || objectId > stats.last) stats.last = objectId;
+        if (loc.key) stats.keys.push(objectId);
+        if (loc.timestamp !== null) {
+          const latency = arrival - Number(loc.timestamp) / 1000;
+          stats.minLatency = stats.minLatency === null ? latency : Math.min(stats.minLatency, latency);
+          stats.maxLatency = stats.maxLatency === null ? latency : Math.max(stats.maxLatency, latency);
+        }
+        stats.firstArrival ??= arrival;
+        stats.lastArrival = arrival;
+        this.totals.objects++; this.totals.bytes += obj.size;
+        if (fill) this.totals.fillObjects++;
+        this.render();
+      }
+
+      // render redraws at most once a frame.
+      render() {
+        if (this.renderPending) return;
+        this.renderPending = true;
+        requestAnimationFrame(() => { this.renderPending = false; this.draw(); });
+      }
+
+      draw() {
+        this.summary.textContent = `${this.totals.objects} objects (${this.totals.fillObjects} on the fill), ` +
+          `${(this.totals.bytes / 1e6).toFixed(2)} MB, ${this.totals.streams} subgroup streams`;
+        const header = element("tr");
+        for (const name of ["group", "via", "objects", "ids", "key@", "bytes", "over", "latency (fill: age)", "End of Group"]) header.append(element("th", name));
+        const rows = [...this.groups.values()].sort((a, b) => (a.group < b.group ? 1 : a.group > b.group ? -1 : a.fill ? 1 : -1)).slice(0, 10);
+        this.table.replaceChildren(header, ...rows.map((stats) => {
+          const row = element("tr");
+          const latency = stats.minLatency === null ? "–" : `${ms(stats.minLatency)}–${ms(stats.maxLatency)}`;
+          for (const cell of [String(stats.group), stats.fill ? "fill" : "live", String(stats.objects),
+            stats.first === null ? "–" : `${stats.first}..${stats.last}`, stats.keys.join(",") || "–",
+            `${(stats.bytes / 1e3).toFixed(1)} kB`, stats.firstArrival === null ? "–" : ms(stats.lastArrival - stats.firstArrival),
+            latency, stats.endOfGroup ? "yes" : ""]) row.append(element("td", cell));
+          return row;
+        }));
+      }
+
+      failed(err) {
+        const text = err.requestError ? `refused: ${err.requestError.name} "${err.requestError.reason}"` : err.message;
+        this.reply.replaceChildren(check(false, text));
+        log(`${this.track.name}: ${text}`);
+      }
+    }
+
+    // --- run ---
+
+    $("target").textContent = `relay ${relay}, namespace ${namespace.join("/")}`;
+    $("stop").onclick = () => {
+      for (const subscription of subscriptions) subscription.cancel();
+      session?.close("stopped");
+      setStatus(true, "Stopped");
+      log("stopped: subscriptions cancelled, session closed");
+    };
+
+    try {
+      session = await Session.connect(relay, { implementation: "moqt-relay/debug-page", log });
+      session.wt.closed.then((info) => { if (!session.closed) { setStatus(false, "Session closed"); log(`session closed: code ${info.closeCode}, "${info.reason}"`); } },
+        (err) => { if (!session.closed) { setStatus(false, "Session closed"); log(`session closed: ${err.message}`); } });
+      $("connection").textContent = [
+        `https://${relay}/moq`,
+        `cert sha-256: ${session.certificateHash}`,
+        `protocol: ${session.protocol || "(none negotiated)"}${session.protocol === "moqt-23" ? "" : "  ✗ want moqt-23"}`,
+        "relay SETUP:", ...session.setupOptions.map((option) => `  ${option}`),
+      ].join("\n");
+      setStatus(true, "Connected");
+      log("connected, SETUP done");
+      await subscribeCatalog();
+      setStatus(true, "Subscribed");
+    } catch (err) {
+      setStatus(false, "Failed");
+      log(`error: ${err.requestError ? `${err.requestError.name} "${err.requestError.reason}"` : err.message}`);
+    }
+  </script>
+</body>
+</html>

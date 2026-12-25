@@ -141,8 +141,10 @@ func normalizeEntries(entries []wire.FetchEntry) []wire.FetchEntry {
 }
 
 func newFetchSender(transport *fakeTransport, cached *track.Track, scheduler *Scheduler, from, to wire.Location) *fetchSender {
-	return &fetchSender{transport: transport, scheduler: scheduler, cached: cached, requestID: 4,
-		from: from, to: to, order: wire.GroupOrderAscending, priority: 128, fill: true}
+	sender := &fetchSender{transport: transport, scheduler: scheduler, cached: cached, requestID: 4,
+		from: from, to: to, order: wire.GroupOrderAscending, fill: true}
+	sender.setPriority(128)
+	return sender
 }
 
 func TestFetchSenderWritesRange(t *testing.T) {

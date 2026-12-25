@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
@@ -18,7 +19,7 @@ import (
 var errFetchStopped = errors.New("relay: FETCH stream stopped by the subscriber")
 
 // fetchSender writes a range of the cache as a FETCH response (T§11.4): a
-// subscription's fill stream now (T§3.4), FETCH itself in Phase 9.
+// subscription's fill stream (T§3.4), or a FETCH's (T§3.2).
 type fetchSender struct {
 	transport moqtransport.Session
 	scheduler *Scheduler
@@ -26,9 +27,11 @@ type fetchSender struct {
 	requestID uint64
 	from, to  wire.Location // inclusive, already clamped to Largest Object
 	order     wire.GroupOrder
-	priority  uint8 // subscriber priority
-	fill      bool  // a fill stream: ahead of the subscription's writes at equal priority
-	opened    bool  // a stream was opened (Stream Count); read after Run returns
+	// priority is the subscriber priority, read on each write: a FETCH's
+	// REQUEST_UPDATE can change it (T§9.5). Set it with setPriority.
+	priority atomic.Uint32
+	fill     bool // a fill stream: ahead of the subscription's writes at equal priority
+	opened   bool // a stream was opened (Stream Count); read after Run returns
 }
 
 // Run writes the range from a snapshot of the cache, then FIN. It returns:
@@ -64,7 +67,7 @@ func (f *fetchSender) Run(ctx context.Context) error {
 		if len(buf) == 0 {
 			return nil
 		}
-		priority := Priority{Subscriber: f.priority, Publisher: publisher, Fill: f.fill}
+		priority := Priority{Subscriber: uint8(f.priority.Load()), Publisher: publisher, Fill: f.fill}
 		err := f.scheduler.Write(ctx, stream, priority, time.Time{}, buf) // no delivery timeouts on FETCH (T§5.2)
 		buf = buf[:0]
 		switch {
@@ -97,6 +100,9 @@ func (f *fetchSender) Run(ctx context.Context) error {
 	_ = stream.Close() // best effort: a failed FIN means the stream is already gone
 	return nil
 }
+
+// setPriority sets the subscriber priority for the writes from now on.
+func (f *fetchSender) setPriority(priority uint8) { f.priority.Store(uint32(priority)) }
 
 // fetchEntries turns a range of the cache, from Track.Range starting at
 // from, into FETCH entries in the stream's group order (T§11.4):

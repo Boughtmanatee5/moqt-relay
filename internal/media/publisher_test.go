@@ -283,6 +283,31 @@ func TestPublisherProperties(t *testing.T) {
 	assert.Empty(t, endOfGroup.Properties, "status objects carry no properties")
 }
 
+// TrackProperties' result for each kind becomes that track's Track
+// Properties; without the hook there are none.
+func TestPublisherTrackProperties(t *testing.T) {
+	encode := func(value uint64) []byte {
+		encoded, err := wire.AppendKeyValues(nil, wire.KeyValues{{Type: 0x0D, Bytes: []byte{byte(value)}}})
+		require.NoError(t, err)
+		return encoded
+	}
+	publisher, err := NewPublisher(syntheticMedia(t, 4, 1, 0), track.NewCache(), PublisherConfig{
+		TrackProperties: func(kind Kind) []byte {
+			if kind == Video {
+				return encode(1)
+			}
+			return encode(2)
+		}})
+	require.NoError(t, err)
+	assert.Equal(t, encode(1), publisher.Video().Properties())
+	assert.Equal(t, encode(2), publisher.Audio().Properties())
+
+	plain, err := NewPublisher(syntheticMedia(t, 4, 1, 0), track.NewCache(), PublisherConfig{})
+	require.NoError(t, err)
+	assert.Empty(t, plain.Video().Properties())
+	assert.Empty(t, plain.Audio().Properties())
+}
+
 func TestPublisherNames(t *testing.T) {
 	cache := track.NewCache()
 	_, err := NewPublisher(syntheticMedia(t, 4, 1, 0), cache, PublisherConfig{})

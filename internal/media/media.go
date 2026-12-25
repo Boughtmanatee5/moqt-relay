@@ -21,8 +21,8 @@ const (
 // GOPs with the audio that plays during each, ready to loop.
 type Media struct {
 	Manifest    Manifest
-	VideoConfig []byte // the avcC record: VIDEO_CONFIG in Phase 8
-	AudioConfig []byte // the AudioSpecificConfig: AUDIO_CONFIG in Phase 8
+	VideoConfig []byte // the avcC record: LOC's VIDEO_CONFIG (msf.TrackProperties)
+	AudioConfig []byte // the AudioSpecificConfig: LOC's AUDIO_CONFIG
 	GOPs        []GOP
 	// Duration is one loop: from the first frame's PTS to the end of the
 	// last frame. The next loop starts Duration after this one.

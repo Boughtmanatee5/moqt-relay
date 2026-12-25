@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -17,9 +18,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Boughtmanatee5/moqt-relay/internal/loc"
 	"github.com/Boughtmanatee5/moqt-relay/internal/media"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport/moqtest"
+	"github.com/Boughtmanatee5/moqt-relay/internal/msf"
 	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
 	"github.com/Boughtmanatee5/moqt-relay/internal/synthetic"
@@ -312,9 +315,12 @@ type groupLine struct {
 	firstID, lastID uint64
 	firstMarked     bool
 	endOfGroup      bool
+	keys            string        // with -msf: "0" for key@0
+	latencyMax      time.Duration // with -msf: the top of the latency (or age) range
 }
 
-var groupLinePattern = regexp.MustCompile(`^(fill )?group (\d+): (\d+) objects? (\d+)(?:\.\.(\d+))?( \(first\))?, .+ over [^,]+(, End of Group)?$`)
+var groupLinePattern = regexp.MustCompile(`^((?:fill|fetch) )?group (\d+): (\d+) objects? (\d+)(?:\.\.(\d+))?( \(first\))?(?: key@([\d,]+))?, .+ over [^,]+` +
+	`(?:, (?:latency|age) -?[\d.]+ms–(-?[\d.]+)ms)?(, End of Group)?$`)
 
 // groupLines parses the output's -groups lines.
 func groupLines(t *testing.T, output string) []groupLine {
@@ -331,7 +337,12 @@ func groupLines(t *testing.T, output string) []groupLine {
 			return value
 		}
 		entry := groupLine{fill: match[1] != "", group: number(match[2]), objects: int(number(match[3])),
-			firstID: number(match[4]), firstMarked: match[6] != "", endOfGroup: match[7] != ""}
+			firstID: number(match[4]), firstMarked: match[6] != "", keys: match[7], endOfGroup: match[9] != ""}
+		if match[8] != "" {
+			millis, err := strconv.ParseFloat(match[8], 64)
+			require.NoError(t, err, line)
+			entry.latencyMax = time.Duration(millis * float64(time.Millisecond))
+		}
 		entry.lastID = entry.firstID
 		if match[5] != "" {
 			entry.lastID = number(match[5])
@@ -346,26 +357,10 @@ func groupLines(t *testing.T, output string) []groupLine {
 // boundaries, up to about 4 s). A subscriber with -fill 1 gets the current
 // GOP from its keyframe on the fill and the rest live, then whole GOPs
 // starting with a marked object 0 and ending with End of Group; audio
-// shares the Group IDs.
+// shares the Group IDs. With -msf, the video GOP's only keyframe is object 0, and
+// latency stays under 500 ms.
 func TestSubscribeMediaTracks(t *testing.T) {
-	dir := filepath.Join("..", "..", "media")
-	if _, err := os.Stat(filepath.Join(dir, media.ManifestFile)); err != nil {
-		t.Skip("no prepared media")
-	}
-	if testing.Short() {
-		t.Skip("waits for real GOPs")
-	}
-	loaded, err := media.Load(dir)
-	require.NoError(t, err)
-	cache := track.NewCache()
-	publisher, err := media.NewPublisher(loaded, cache, media.PublisherConfig{})
-	require.NoError(t, err)
-	go func() { _ = publisher.Run(t.Context()) }()
-	require.Eventually(t, func() bool { // the current GOP is cached at once
-		_, hasAudio := publisher.Audio().Largest()
-		_, hasVideo := publisher.Video().Largest()
-		return hasAudio && hasVideo
-	}, 5*time.Second, time.Millisecond)
+	loaded, cache := publishPreparedMedia(t)
 
 	type subscriber struct {
 		name     string
@@ -381,7 +376,7 @@ func TestSubscribeMediaTracks(t *testing.T) {
 		require.NoError(t, err)
 		commandsReader, commands := io.Pipe()
 		t.Cleanup(func() { _ = commands.Close() })
-		out, done := subscribeInBackground(t, cliT, config{track: name, priority: 128, groups: true, commands: commandsReader,
+		out, done := subscribeInBackground(t, cliT, config{track: name, priority: 128, groups: true, msf: true, commands: commandsReader,
 			filter: &wire.LocationFilter{Type: wire.FilterNextObject}, fill: true, fillGroups: 1})
 		subscribers = append(subscribers, &subscriber{name: trackName, commands: commands, out: out, done: done})
 	}
@@ -432,6 +427,12 @@ func TestSubscribeMediaTracks(t *testing.T) {
 		assert.Equal(t, current.group+1, next.group, sub.name)
 		assert.Equal(t, uint64(0), next.firstID, sub.name)
 		assert.True(t, next.firstMarked, "%s: object 0 is marked first", sub.name)
+		if sub.name == "bbb/video" {
+			assert.Equal(t, "0", next.keys, "%s: the keyframe is object 0 only", sub.name)
+		} else {
+			assert.Empty(t, next.keys, "audio has no frame marking")
+		}
+		assert.Less(t, next.latencyMax, 500*time.Millisecond, "%s: latency from the publisher, in-process", sub.name)
 		assert.True(t, next.endOfGroup, sub.name)
 		assert.Equal(t, next.lastID+1, uint64(next.objects), sub.name)
 		gop := loaded.GOPs[next.group%uint64(len(loaded.GOPs))]
@@ -450,6 +451,281 @@ func TestSubscribeMediaTracks(t *testing.T) {
 		shared = shared || groupsSeen[1][group]
 	}
 	assert.True(t, shared, "video and audio share Group IDs: %v, %v", groupsSeen[0], groupsSeen[1])
+}
+
+// publishPreparedMedia publishes the real prepared file on the real clock,
+// as the relay's -media does (msf.NewPublisher: the catalog and the LOC
+// media tracks), and returns it with the cache once both media tracks have
+// their current GOP. It skips the test
+// if media/ is missing, or with -short (the tests wait for real GOPs).
+func publishPreparedMedia(t *testing.T) (*media.Media, *track.Cache) {
+	t.Helper()
+	dir := filepath.Join("..", "..", "media")
+	if _, err := os.Stat(filepath.Join(dir, media.ManifestFile)); err != nil {
+		t.Skip("no prepared media")
+	}
+	if testing.Short() {
+		t.Skip("waits for real GOPs")
+	}
+	loaded, err := media.Load(dir)
+	require.NoError(t, err)
+	cache := track.NewCache()
+	publisher, err := msf.NewPublisher(loaded, cache, msf.Config{})
+	require.NoError(t, err)
+	go func() { _ = publisher.Run(t.Context()) }()
+	require.Eventually(t, func() bool { // the current GOP is cached at once
+		_, hasAudio := publisher.Audio().Largest()
+		_, hasVideo := publisher.Video().Largest()
+		return hasAudio && hasVideo
+	}, 5*time.Second, time.Millisecond)
+	return loaded, cache
+}
+
+// The LOC properties survive the relay: SUBSCRIBE_OK carries the codec
+// config as Track Properties, and every received object its TIMESTAMP (the
+// wall-clock time it was published, so close to when it arrived) and, on
+// video, frame marking with Independent on object 0 only. Read from the
+// subscriber's received track, since moqcli prints only byte counts for
+// odd-type properties.
+func TestSubscribeMediaLOCProperties(t *testing.T) {
+	loaded, cache := publishPreparedMedia(t)
+	for _, tc := range []struct {
+		name  string
+		video bool
+	}{{"bbb/video", true}, {"bbb/audio", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srvT, cliT := moqtest.QUICPair(t)
+			serveRelay(t, srvT, cache, false)
+			conn := connect(t.Context(), cliT, false, func() {}, config{}, newPrinter(io.Discard, config{}), 0)
+			defer conn.close()
+			name, err := parseTrack(tc.name)
+			require.NoError(t, err)
+			live, err := subscribeOn(t.Context(), conn, name, wire.SubscriptionParams{SubscriberPriority: 128, HasSubscriberPriority: true,
+				LocationFilter: wire.LocationFilter{Type: wire.FilterNextObject}, HasLocationFilter: true})
+			require.NoError(t, err)
+			defer live.stop()
+
+			trackProps, err := loc.ParseTrackProperties(live.upstream.Reply().TrackProperties)
+			require.NoError(t, err)
+			if tc.video {
+				assert.Equal(t, loc.TrackProperties{VideoConfig: loaded.VideoConfig}, trackProps)
+			} else {
+				assert.Equal(t, loc.TrackProperties{AudioConfig: loaded.AudioConfig}, trackProps)
+			}
+
+			// Objects until the next group's object 1, so a keyframe and
+			// frames on either side of it are seen.
+			sawKeyframe := false
+			for done := false; !done; {
+				var result cursorResult
+				select {
+				case result = <-live.objects:
+				case <-time.After(5 * time.Second):
+					t.Fatal("no object")
+				}
+				require.NoError(t, result.err)
+				obj := result.obj
+				if obj.Status != track.StatusNormal {
+					assert.Empty(t, obj.Properties, "%v %v", obj.Location, obj.Status)
+					continue
+				}
+				props, err := loc.ParseObjectProperties(obj.Properties)
+				require.NoError(t, err, obj.Location)
+				require.True(t, props.HasTimestamp, obj.Location)
+				published := time.UnixMicro(int64(props.Timestamp))
+				assert.WithinDuration(t, obj.Arrived, published, 500*time.Millisecond, "%v", obj.Location)
+				if tc.video {
+					require.NotNil(t, props.FrameMarking, obj.Location)
+					assert.True(t, props.FrameMarking.Start && props.FrameMarking.End, obj.Location)
+					assert.Equal(t, obj.Location.Object == 0, props.FrameMarking.Independent, obj.Location)
+				} else {
+					assert.Nil(t, props.FrameMarking, obj.Location)
+				}
+				sawKeyframe = sawKeyframe || obj.Location.Object == 0
+				done = sawKeyframe && obj.Location.Object == 1
+			}
+		})
+	}
+}
+
+// The catalog through a relay, joined as MSF says (Next Object plus a fill
+// of the current group): one valid draft-02 catalog object describing
+// video and audio, whose initRefs name the codec configs that really are
+// in each track's SUBSCRIBE_OK, then End of Group on the fill.
+func TestSubscribeMediaCatalog(t *testing.T) {
+	_, cache := publishPreparedMedia(t)
+	srvT, cliT := moqtest.QUICPair(t)
+	serveRelay(t, srvT, cache, false)
+	conn := connect(t.Context(), cliT, false, func() {}, config{}, newPrinter(io.Discard, config{}), 0)
+	defer conn.close()
+	subscribeTo := func(trackName string, fill bool) *liveSubscription {
+		t.Helper()
+		name, err := parseTrack(trackName)
+		require.NoError(t, err)
+		params := wire.SubscriptionParams{SubscriberPriority: 0, HasSubscriberPriority: true,
+			LocationFilter: wire.LocationFilter{Type: wire.FilterNextObject}, HasLocationFilter: true}
+		if fill {
+			params.Fill = &wire.SubscriptionParams{
+				LocationFilter: wire.LocationFilter{Type: wire.FilterRelativeStart, StartGroup: 1}, HasLocationFilter: true}
+		}
+		live, err := subscribeOn(t.Context(), conn, name, params)
+		require.NoError(t, err)
+		t.Cleanup(live.stop)
+		return live
+	}
+
+	catalogSub := subscribeTo("bbb/catalog", true)
+	fill := catalogSub.upstream.Fill()
+	require.NotNil(t, fill)
+	entry, err := fill.Next(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, wire.FetchObject, entry.Kind)
+	assert.Equal(t, uint64(0), entry.Location.Object)
+	assert.Equal(t, uint8(0), entry.Priority)
+	var catalog msf.Catalog
+	require.NoError(t, json.Unmarshal(entry.Payload, &catalog), string(entry.Payload))
+	require.NoError(t, catalog.Validate())
+	assert.Equal(t, "draft-02", catalog.Version)
+	assert.InDelta(t, time.Now().UnixMilli(), catalog.GeneratedAt, float64(msf.DefaultCatalogInterval.Milliseconds()))
+	endOfGroup, err := fill.Next(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, wire.FetchEndOfGroup, endOfGroup.Kind)
+
+	initData := make(map[string]msf.InitData)
+	for _, entry := range catalog.InitDataList {
+		initData[entry.ID] = entry
+	}
+	require.Len(t, catalog.Tracks, 2)
+	for _, described := range catalog.Tracks {
+		ref, ok := initData[described.InitRef]
+		require.True(t, ok, described.Name)
+		assert.Equal(t, msf.InitDataTrackProperty, ref.Type)
+		trackProps, err := loc.ParseTrackProperties(subscribeTo("bbb/"+described.Name, false).upstream.Reply().TrackProperties)
+		require.NoError(t, err)
+		switch described.Role {
+		case msf.RoleVideo:
+			assert.Equal(t, "0x0D", ref.Data)
+			assert.NotEmpty(t, trackProps.VideoConfig)
+		case msf.RoleAudio:
+			assert.Equal(t, "0x0F", ref.Data)
+			assert.NotEmpty(t, trackProps.AudioConfig)
+		default:
+			t.Errorf("unexpected role %q", described.Role)
+		}
+	}
+}
+
+// -msf on hand-built tracks: media objects show "key" and their latency
+// (age on the fill) instead of raw properties, the track properties are
+// decoded, -groups lines carry key@ and the latency range, the summary the
+// latency totals; catalog objects print whole, validated, even with
+// -groups.
+func TestSubscribeMSF(t *testing.T) {
+	avcC := []byte{0x01, 0x64, 0x00, 0x28, 0xff, 0xe1}
+	videoProps, err := loc.AppendTrackProperties(nil, loc.TrackProperties{VideoConfig: avcC})
+	require.NoError(t, err)
+	videoName := wire.FullTrackName{Namespace: wire.Namespace{[]byte("bbb")}, Name: []byte("video")}
+	catalogName := wire.FullTrackName{Namespace: wire.Namespace{[]byte("bbb")}, Name: []byte("catalog")}
+
+	// newSource adds an empty track named name to a new cache and serves
+	// it from a relay Peer.
+	newSource := func(t *testing.T, name wire.FullTrackName, properties []byte) (*track.Track, moqtransport.Session) {
+		t.Helper()
+		srvT, cliT := moqtest.QUICPair(t)
+		cache := track.NewCache()
+		source, err := track.New(name, properties, track.Config{})
+		require.NoError(t, err)
+		require.NoError(t, cache.Add(source))
+		serveRelay(t, srvT, cache, false)
+		return source, cliT
+	}
+	appendFrame := func(t *testing.T, source *track.Track, group, object uint64, key bool) {
+		t.Helper()
+		props := objectProps(t, loc.ObjectProperties{Timestamp: uint64(time.Now().UnixMicro()), HasTimestamp: true,
+			FrameMarking: &loc.FrameMarking{Start: true, End: true, Independent: key}})
+		require.NoError(t, source.Append(&track.Object{Location: wire.Location{Group: group, Object: object}, Priority: 1,
+			FirstInSubgroup: object == 0, Payload: []byte{0, 0, 1}, Properties: props}))
+	}
+	appendStatus := func(t *testing.T, source *track.Track, group, object uint64, status track.Status) {
+		t.Helper()
+		require.NoError(t, source.Append(&track.Object{Location: wire.Location{Group: group, Object: object}, Priority: 1, Status: status}))
+	}
+	// publishVideo publishes group 5 (objects 0 and 1 before subscribing,
+	// so on the fill; 2 live), then group 6's keyframe and End of Track.
+	publishVideo := func(t *testing.T, groups bool) []string {
+		source, cliT := newSource(t, videoName, videoProps)
+		appendFrame(t, source, 5, 0, true)
+		appendFrame(t, source, 5, 1, false)
+		out, done := subscribeInBackground(t, cliT, config{track: videoName, priority: 128, msf: true, groups: groups,
+			filter: &wire.LocationFilter{Type: wire.FilterNextObject}, fill: true, fillGroups: 1})
+		waitOutput(t, out, "fill complete")
+		appendFrame(t, source, 5, 2, false)
+		appendStatus(t, source, 5, 3, track.StatusEndOfGroup)
+		waitOutput(t, out, "End") // group 6's stream mustn't overtake group 5's
+		appendFrame(t, source, 6, 0, true)
+		appendStatus(t, source, 6, 1, track.StatusEndOfTrack)
+		require.NoError(t, waitResult(t, done))
+		lines := stampedLines(out.String())
+		assert.Len(t, linesWith(lines, "track properties: VIDEO_CONFIG avcC avc1.640028 (6 bytes)"), 1, out.String())
+		assert.Empty(t, linesWith(lines, "props=["), "LOC properties are decoded")
+		assert.Regexp(t, `; latency min/avg/max -?[\d.]+ms/-?[\d.]+ms/-?[\d.]+ms$`, lines[len(lines)-1])
+		return lines
+	}
+
+	t.Run("objects", func(t *testing.T) {
+		lines := publishVideo(t, false)
+		for _, want := range []string{
+			`^\{5,0\} fill subgroup=0 priority=1 key age=-?[\d.]+ms size=3$`,
+			`^\{5,1\} fill subgroup=0 priority=1 age=-?[\d.]+ms size=3$`,
+			`^\{5,2\} stream subgroup=0 priority=1 latency=-?[\d.]+ms size=3 Δ\S+$`,
+			`^\{6,0\} stream subgroup=0 priority=1 first key latency=-?[\d.]+ms size=3 Δ\S+$`,
+		} {
+			matched := false
+			for _, line := range lines {
+				matched = matched || regexp.MustCompile(want).MatchString(line)
+			}
+			assert.True(t, matched, "no line matching %s in:\n%s", want, strings.Join(lines, "\n"))
+		}
+	})
+
+	t.Run("groups", func(t *testing.T) {
+		lines := publishVideo(t, true)
+		assert.Len(t, linesWith(lines, "fill group 5: 2 objects 0..1 key@0, 6 bytes over "), 1, strings.Join(lines, "\n"))
+		assert.Regexp(t, `, age -?[\d.]+ms–-?[\d.]+ms$`, linesWith(lines, "fill group 5:")[0])
+		var live []string
+		for _, line := range lines {
+			if strings.HasPrefix(line, "group ") {
+				live = append(live, line)
+			}
+		}
+		require.Len(t, live, 2, strings.Join(lines, "\n"))
+		assert.Regexp(t, `^group 5: 1 object 2, 3 bytes over 0s, latency -?[\d.]+ms–-?[\d.]+ms, End of Group$`, live[0])
+		assert.Regexp(t, `^group 6: 1 object 0 \(first\) key@0, 3 bytes over 0s, latency -?[\d.]+ms–-?[\d.]+ms$`, live[1])
+	})
+
+	t.Run("catalog", func(t *testing.T) {
+		source, cliT := newSource(t, catalogName, nil)
+		catalog := msf.Catalog{Version: msf.CatalogVersion, GeneratedAt: 1_798_065_240_000, Tracks: []msf.Track{
+			{Name: "video", Packaging: msf.PackagingLOC, Role: msf.RoleVideo, IsLive: true, Codec: "avc1.640028", Bitrate: 1, Framerate: 24}}}
+		payload, err := json.Marshal(catalog)
+		require.NoError(t, err)
+		require.NoError(t, source.Append(&track.Object{Location: wire.Location{Group: 3}, Priority: 1, Payload: payload, FirstInSubgroup: true}))
+		appendStatus(t, source, 3, 1, track.StatusEndOfGroup)
+
+		out, done := subscribeInBackground(t, cliT, config{track: catalogName, priority: 0, msf: true, groups: true,
+			filter: &wire.LocationFilter{Type: wire.FilterNextObject}, fill: true, fillGroups: 1})
+		waitOutput(t, out, "fill complete")
+		require.NoError(t, source.Append(&track.Object{Location: wire.Location{Group: 4}, Priority: 1, Payload: []byte("{oops"), FirstInSubgroup: true}))
+		appendStatus(t, source, 4, 1, track.StatusEndOfTrack)
+		require.NoError(t, waitResult(t, done))
+
+		output := out.String()
+		assert.Contains(t, output, "{3,0} fill subgroup=0 priority=1 size="+strconv.Itoa(len(payload))+
+			" catalog draft-02, generated 2026-12-23 22:34:00.000Z, valid\n    {\n")
+		assert.Contains(t, output, `    "version": "draft-02",`)
+		assert.Regexp(t, `\{4,0\} stream subgroup=0 priority=1 first size=5 Δ\S+ catalog: not JSON: `, output)
+		assert.NotContains(t, output, "group 3:", "catalog objects aren't summarised by -groups")
+	})
 }
 
 func TestSubscribeUnknownTrack(t *testing.T) {

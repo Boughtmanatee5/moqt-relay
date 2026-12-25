@@ -635,3 +635,60 @@ func TestMoveSubscriptionsNoDeadline(t *testing.T) {
 	assert.NoError(t, pp.clientSn.Context().Err(), "no second GOAWAY: the session is still up")
 	assert.Equal(t, 1, pp.relay.ActiveSubscriptions())
 }
+
+// --- TRACK_STATUS ---
+
+// TRACK_STATUS answers as SUBSCRIBE would, without subscribing: Largest
+// Object and the Track Properties; for an empty track no LARGEST_OBJECT;
+// with INCLUDE_PROPERTIES 0 no properties.
+func TestTrackStatus(t *testing.T) {
+	for _, tr := range moqtest.Transports {
+		t.Run(tr.Name, func(t *testing.T) {
+			pp := newPeerPair(t, tr.Pair, tr.WebTransport)
+			properties := []byte{0x10, 0x05}
+			source := pp.addTrack(t, properties)
+
+			empty, err := pp.client.TrackStatus(t.Context(), pp.clientSn, testName, wire.SubscriptionParams{})
+			require.NoError(t, err)
+			assert.False(t, empty.HasLargestObject, "nothing published yet")
+			assert.Equal(t, properties, empty.TrackProperties)
+
+			appendObjects(t, source, object(4, 0, 0), object(4, 1, 0))
+			status, err := pp.client.TrackStatus(t.Context(), pp.clientSn, testName, wire.SubscriptionParams{})
+			require.NoError(t, err)
+			assert.True(t, status.HasLargestObject)
+			assert.Equal(t, loc(4, 1), status.LargestObject)
+			assert.Equal(t, properties, status.TrackProperties)
+			assert.False(t, status.HasExpires)
+
+			bare, err := pp.client.TrackStatus(t.Context(), pp.clientSn, testName,
+				wire.SubscriptionParams{IncludeProperties: false, HasIncludeProperties: true})
+			require.NoError(t, err)
+			assert.Empty(t, bare.TrackProperties)
+			assert.Equal(t, loc(4, 1), bare.LargestObject)
+
+			assert.Equal(t, 0, pp.relay.ActiveSubscriptions(), "no subscription is created")
+		})
+	}
+}
+
+func TestTrackStatusRejections(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	_, err := pp.client.TrackStatus(t.Context(), pp.clientSn, testName, wire.SubscriptionParams{})
+	requireRejected(t, err, wire.ReqErrDoesNotExist)
+
+	source := pp.addTrack(t, nil)
+	appendObjects(t, source, object(1, 0, 0))
+	changed := object(1, 0, 0)
+	changed.Payload = []byte("different")
+	require.ErrorIs(t, source.Append(changed), track.ErrMalformedTrack)
+	_, err = pp.client.TrackStatus(t.Context(), pp.clientSn, testName, wire.SubscriptionParams{})
+	requireRejected(t, err, wire.ReqErrMalformedTrack)
+
+	// The session carries on: other requests still work.
+	other, err := track.New(wire.FullTrackName{Namespace: testName.Namespace, Name: []byte("audio")}, nil, track.Config{})
+	require.NoError(t, err)
+	require.NoError(t, pp.cache.Add(other))
+	_, err = pp.client.TrackStatus(t.Context(), pp.clientSn, other.Name(), wire.SubscriptionParams{})
+	require.NoError(t, err)
+}

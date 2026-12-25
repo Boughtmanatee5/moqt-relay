@@ -22,6 +22,7 @@ import (
 	"github.com/Boughtmanatee5/moqt-relay/internal/devcert"
 	"github.com/Boughtmanatee5/moqt-relay/internal/media"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
+	"github.com/Boughtmanatee5/moqt-relay/internal/msf"
 	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
 	"github.com/Boughtmanatee5/moqt-relay/internal/synthetic"
@@ -89,12 +90,15 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("loading media from %s: %w", *mediaDir, err)
 		}
-		publisher, err := media.NewPublisher(loaded, cache, media.PublisherConfig{})
+		// An MSF broadcast: the catalog, then the media tracks with LOC
+		// properties (TIMESTAMP and frame marking on objects, the codec
+		// configs on the tracks).
+		publisher, err := msf.NewPublisher(loaded, cache, msf.Config{})
 		if err != nil {
 			return fmt.Errorf("starting the media publisher: %w", err)
 		}
-		log.Printf("publishing %v, %v from %s (%d GOPs, loop %s)", publisher.Video().Name(), publisher.Audio().Name(),
-			*mediaDir, len(loaded.GOPs), loaded.Duration.Round(time.Millisecond))
+		log.Printf("publishing %v, %v, %v from %s (%d GOPs, loop %s)", publisher.Catalog().Name(), publisher.Video().Name(),
+			publisher.Audio().Name(), *mediaDir, len(loaded.GOPs), loaded.Duration.Round(time.Millisecond))
 		go func() {
 			if err := publisher.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("media publisher: %v", err)

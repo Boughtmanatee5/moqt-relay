@@ -574,9 +574,9 @@ func (sub *subscription) startFill(requestID uint64, plan *fillPlan) {
 		from:      plan.from,
 		to:        plan.to,
 		order:     plan.order,
-		priority:  plan.priority,
 		fill:      true,
 	}
+	fill.setPriority(plan.priority)
 	sub.fills[fill] = cancel
 	go func() {
 		_ = fill.Run(ctx) // a fill's failure is a reset of its stream; the subscription carries on

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
+	"github.com/Boughtmanatee5/moqt-relay/internal/msf"
 	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
 	"github.com/Boughtmanatee5/moqt-relay/internal/track"
 	"github.com/Boughtmanatee5/moqt-relay/internal/wire"
@@ -29,7 +30,11 @@ type printer struct {
 	// received on the subscription.
 	groupMode bool
 	live      groupTally
-	start     time.Time
+	// msf decodes LOC properties and catalog objects (-msf); catalogTrack:
+	// the subscription is to a catalog track (MSF names it "catalog").
+	msf          bool
+	catalogTrack bool
+	start        time.Time
 
 	// The subscription, once SUBSCRIBE_OK has arrived.
 	alias    uint64
@@ -58,6 +63,13 @@ type printer struct {
 	publishDone  *wire.PublishDone
 	sawLastGroup bool
 	lastGroup    uint64
+	// For "moqcli namespaces": the namespaces announced and not done.
+	activeNamespaces map[wire.Key]bool
+	announced        int
+	// With -msf, live objects' latency (arrival − LOC TIMESTAMP).
+	latencies              int
+	latencySum             time.Duration
+	latencyMin, latencyMax time.Duration
 }
 
 // streamKey identifies a subscription's (or fill's) streams across
@@ -72,6 +84,9 @@ type fillView struct {
 	tag        string // "fill", or "fill#ID" for an update's
 	descending bool
 	objects    int
+	bytes      int
+	groups     int           // distinct groups with objects, counted on change
+	lastGroup  uint64        // the latest object's group, for groups
 	prev       wire.Location // the previous entry's location
 	hasPrev    bool
 	tally      groupTally // with -groups, the group being received
@@ -85,6 +100,10 @@ type groupTally struct {
 	firstID, lastID           uint64
 	firstMarked               bool // the first object was marked FirstInSubgroup
 	firstArrived, lastArrived time.Time
+	// With -msf: keyframes' object IDs, and the latency (or age) range.
+	keys                   []uint64
+	latencies              int
+	latencyMin, latencyMax time.Duration
 }
 
 // add counts one object of the group (the first starts the tally).
@@ -98,8 +117,26 @@ func (g *groupTally) add(location wire.Location, size int, firstInSubgroup bool,
 	g.lastArrived = at
 }
 
-func newPrinter(out io.Writer, verbose, groups bool) *printer {
-	return &printer{out: out, verbose: verbose, groupMode: groups, start: time.Now(),
+// noteLOC adds what -msf decoded of the group's latest object.
+func (g *groupTally) noteLOC(objectID uint64, summary locSummary) {
+	if summary.key {
+		g.keys = append(g.keys, objectID)
+	}
+	if summary.hasLatency {
+		if g.latencies == 0 || summary.latency < g.latencyMin {
+			g.latencyMin = summary.latency
+		}
+		if g.latencies == 0 || summary.latency > g.latencyMax {
+			g.latencyMax = summary.latency
+		}
+		g.latencies++
+	}
+}
+
+// newPrinter returns a printer for cfg's output options (-v, -groups,
+// -msf).
+func newPrinter(out io.Writer, cfg config) *printer {
+	return &printer{out: out, verbose: cfg.verbose, groupMode: cfg.groups, msf: cfg.msf, start: time.Now(),
 		streams: make(map[streamKey]int), fetchStreams: make(map[streamKey]int), fills: make(map[uint64]*fillView)}
 }
 
@@ -216,6 +253,7 @@ func (p *printer) subscribed(name wire.FullTrackName, upstream *relay.Upstream) 
 	defer p.mu.Unlock()
 	reply := upstream.Reply()
 	p.alias, p.hasAlias = reply.TrackAlias, true
+	p.catalogTrack = string(name.Name) == msf.CatalogTrackName
 	largest := "none"
 	if reply.HasLargestObject {
 		largest = reply.LargestObject.String()
@@ -224,8 +262,12 @@ func (p *printer) subscribed(name wire.FullTrackName, upstream *relay.Upstream) 
 	if reply.HasExpires && reply.Expires > 0 {
 		expires = fmt.Sprintf("%dms", reply.Expires)
 	}
+	trackProperties := formatProperties(reply.TrackProperties)
+	if p.msf {
+		trackProperties = describeTrackProperties(reply.TrackProperties)
+	}
 	p.line(time.Now(), "subscribed to %v: track alias %d, largest object %s, expires %s, track properties: %s",
-		name, reply.TrackAlias, largest, expires, formatProperties(reply.TrackProperties))
+		name, reply.TrackAlias, largest, expires, trackProperties)
 }
 
 // object prints one object from the subscription's track, after any IDs
@@ -259,11 +301,17 @@ func (p *printer) object(received *track.Track, obj *track.Object) {
 		p.groups++
 		p.lastGroup, p.sawLastGroup = obj.Location.Group, true
 	}
-	if p.groupMode {
+	var decoded locSummary
+	if p.msf && !p.catalogTrack {
+		decoded = describeLOC(obj.Properties, obj.Arrived, "latency")
+		p.noteLatency(decoded)
+	}
+	if p.groupMode && !(p.msf && p.catalogTrack) { // catalog objects are always shown whole
 		if p.live.active && p.live.group != obj.Location.Group {
 			p.flushGroup(&p.live, "", "") // its End of Group didn't arrive (yet)
 		}
 		p.live.add(obj.Location, len(obj.Payload), obj.FirstInSubgroup, obj.Arrived)
+		p.live.noteLOC(obj.Location.Object, decoded)
 		return
 	}
 	mode := "stream"
@@ -274,11 +322,44 @@ func (p *printer) object(received *track.Track, obj *track.Object) {
 	if obj.FirstInSubgroup {
 		flags.WriteString(" first")
 	}
-	if len(obj.Properties) > 0 {
+	switch {
+	case p.msf && p.catalogTrack:
+		header, body := describeCatalog(obj.Location, obj.Payload)
+		p.line(obj.Arrived, "%v %s subgroup=%d priority=%d%s size=%d %s %s",
+			obj.Location, mode, obj.Subgroup, obj.Priority, flags.String(), len(obj.Payload), gap, header)
+		p.indented(body)
+		return
+	case p.msf:
+		flags.WriteString(decoded.text)
+	case len(obj.Properties) > 0:
 		fmt.Fprintf(&flags, " props=[%s]", formatProperties(obj.Properties))
 	}
 	p.line(obj.Arrived, "%v %s subgroup=%d priority=%d%s size=%d %s%s",
 		obj.Location, mode, obj.Subgroup, obj.Priority, flags.String(), len(obj.Payload), gap, payloadText(obj.Payload))
+}
+
+// noteLatency adds a live object's latency to the summary's. The caller
+// holds p.mu.
+func (p *printer) noteLatency(decoded locSummary) {
+	if !decoded.hasLatency {
+		return
+	}
+	if p.latencies == 0 || decoded.latency < p.latencyMin {
+		p.latencyMin = decoded.latency
+	}
+	if p.latencies == 0 || decoded.latency > p.latencyMax {
+		p.latencyMax = decoded.latency
+	}
+	p.latencies++
+	p.latencySum += decoded.latency
+}
+
+// indented writes lines (a catalog's JSON) under the line before, without
+// timestamps. The caller holds p.mu.
+func (p *printer) indented(lines []string) {
+	for _, text := range lines {
+		fmt.Fprintf(p.out, "    %s\n", text)
+	}
 }
 
 // flushGroup prints the group tally holds, if any, and clears it. tag
@@ -300,8 +381,23 @@ func (p *printer) flushGroup(tally *groupTally, tag, ending string) {
 	if tally.firstMarked {
 		marked = " (first)"
 	}
-	p.line(tally.lastArrived, "%sgroup %d: %d %s%s, %s over %s%s", prefix, tally.group, tally.objects, ids, marked,
-		formatBytes(tally.bytes), tally.lastArrived.Sub(tally.firstArrived).Round(time.Millisecond), ending)
+	if len(tally.keys) > 0 {
+		keys := make([]string, len(tally.keys))
+		for index, objectID := range tally.keys {
+			keys[index] = fmt.Sprint(objectID)
+		}
+		marked += " key@" + strings.Join(keys, ",")
+	}
+	latency := ""
+	if tally.latencies > 0 {
+		label := "latency"
+		if tag != "" {
+			label = "age" // fill entries come from the cache
+		}
+		latency = fmt.Sprintf(", %s %s–%s", label, formatLatency(tally.latencyMin), formatLatency(tally.latencyMax))
+	}
+	p.line(tally.lastArrived, "%sgroup %d: %d %s%s, %s over %s%s%s", prefix, tally.group, tally.objects, ids, marked,
+		formatBytes(tally.bytes), tally.lastArrived.Sub(tally.firstArrived).Round(time.Millisecond), latency, ending)
 	*tally = groupTally{}
 }
 
@@ -347,11 +443,22 @@ func (p *printer) fillEntry(view *fillView, entry relay.FillEntry) {
 	switch entry.Kind {
 	case wire.FetchObject:
 		view.objects++
-		if p.groupMode {
+		view.bytes += len(entry.Payload)
+		if view.objects == 1 || entry.Location.Group != view.lastGroup {
+			view.groups++
+			view.lastGroup = entry.Location.Group
+		}
+		catalog := p.msf && p.catalogTrack
+		var decoded locSummary
+		if p.msf && !catalog {
+			decoded = describeLOC(entry.Properties, entry.Arrived, "age")
+		}
+		if p.groupMode && !catalog {
 			if view.tally.active && view.tally.group != entry.Location.Group {
 				p.flushGroup(&view.tally, view.tag, "")
 			}
 			view.tally.add(entry.Location, len(entry.Payload), false, entry.Arrived)
+			view.tally.noteLOC(entry.Location.Object, decoded)
 			view.prev, view.hasPrev = entry.Location, true
 			return
 		}
@@ -360,7 +467,17 @@ func (p *printer) fillEntry(view *fillView, entry relay.FillEntry) {
 			where = "datagram"
 		}
 		props := ""
-		if len(entry.Properties) > 0 {
+		switch {
+		case catalog:
+			header, body := describeCatalog(entry.Location, entry.Payload)
+			p.line(entry.Arrived, "%v %s %s priority=%d size=%d %s",
+				entry.Location, view.tag, where, entry.Priority, len(entry.Payload), header)
+			p.indented(body)
+			view.prev, view.hasPrev = entry.Location, true
+			return
+		case p.msf:
+			props = decoded.text
+		case len(entry.Properties) > 0:
 			props = fmt.Sprintf(" props=[%s]", formatProperties(entry.Properties))
 		}
 		p.line(entry.Arrived, "%v %s %s priority=%d%s size=%d%s",
@@ -371,7 +488,9 @@ func (p *printer) fillEntry(view *fillView, entry relay.FillEntry) {
 		if entry.Kind == wire.FetchEndOfTrack {
 			what = "End of Track"
 		}
-		if entry.Kind == wire.FetchEndOfGroup && view.tally.active && view.tally.group == entry.Location.Group {
+		// The marker is about the previous object (it carries no location),
+		// which an active tally ends with: End of Range markers flush it.
+		if entry.Kind == wire.FetchEndOfGroup && view.tally.active {
 			p.flushGroup(&view.tally, view.tag, ", End of Group")
 			view.prev.Object = math.MaxUint64
 			return
@@ -396,6 +515,119 @@ func (p *printer) fillEntry(view *fillView, entry relay.FillEntry) {
 	}
 }
 
+// fetchAccepted prints a FETCH's REQUEST_OK: whether Largest Object was
+// inside the range (the response then ends there), and the Track
+// Properties.
+func (p *printer) fetchAccepted(name wire.FullTrackName, request *relay.FetchRequest) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.catalogTrack = string(name.Name) == msf.CatalogTrackName
+	reply := request.Reply()
+	largest := "beyond the range"
+	if reply.HasLargestObject {
+		largest = reply.LargestObject.String() + " (inside the range: the response ends there)"
+	}
+	trackProperties := formatProperties(reply.TrackProperties)
+	if p.msf {
+		trackProperties = describeTrackProperties(reply.TrackProperties)
+	}
+	p.line(time.Now(), "fetching %v: request %d, largest object %s, track properties: %s",
+		name, request.RequestID(), largest, trackProperties)
+}
+
+// namespacesSubscribed prints a SUBSCRIBE_NAMESPACE's REQUEST_OK.
+func (p *printer) namespacesSubscribed(prefix wire.Namespace) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.activeNamespaces = make(map[wire.Key]bool)
+	p.line(time.Now(), "subscribed to namespaces under %s", describePrefix(prefix))
+}
+
+// namespaceEvent prints a NAMESPACE or NAMESPACE_DONE (or one implied by a
+// prefix update or the subscription ending).
+func (p *printer) namespaceEvent(event relay.NamespaceEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := event.Namespace.Key()
+	if event.Done {
+		delete(p.activeNamespaces, key)
+		p.line(time.Now(), "NAMESPACE_DONE %s", event.Namespace)
+		return
+	}
+	p.activeNamespaces[key] = true
+	p.announced++
+	p.line(time.Now(), "NAMESPACE %s", event.Namespace)
+}
+
+// namespaceUpdate prints the outcome of a prefix update.
+func (p *printer) namespaceUpdate(prefix wire.Namespace, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if rejected, ok := errors.AsType[*relay.RejectedError](err); ok {
+		p.line(now, "prefix %s: REQUEST_ERROR %v %q", describePrefix(prefix), rejected.RequestError.Code, rejected.RequestError.Reason)
+		return
+	}
+	if err != nil {
+		p.line(now, "prefix %s: %v", describePrefix(prefix), err)
+		return
+	}
+	p.line(now, "prefix %s: REQUEST_OK", describePrefix(prefix))
+}
+
+// namespacesEnded prints how a namespace subscription ended, if not by us.
+func (p *printer) namespacesEnded(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	switch code, _, isReset := moqtransport.StreamErrorCode(err); {
+	case errors.Is(err, io.EOF):
+		p.line(now, "the relay ended the namespace subscription")
+	case errors.Is(err, context.Canceled):
+	case isReset:
+		p.line(now, "namespace subscription reset by the relay: %v (%#x)", wire.StreamErrorCode(code), code)
+	default:
+		p.line(now, "namespace subscription ended: %v", err)
+	}
+}
+
+// namespacesSummary prints the totals.
+func (p *printer) namespacesSummary() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fmt.Fprintf(p.out, "summary: %s announced, %d active, over %.2fs\n",
+		plural(p.announced, "namespace"), len(p.activeNamespaces), time.Since(p.start).Seconds())
+}
+
+// trackStatus prints a TRACK_STATUS reply.
+func (p *printer) trackStatus(name wire.FullTrackName, reply *wire.RequestOK) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	largest := "none (nothing published yet)"
+	if reply.HasLargestObject {
+		largest = reply.LargestObject.String()
+	}
+	expires := "none"
+	if reply.HasExpires && reply.Expires > 0 {
+		expires = fmt.Sprintf("%dms", reply.Expires)
+	}
+	trackProperties := formatProperties(reply.TrackProperties)
+	if p.msf {
+		trackProperties = describeTrackProperties(reply.TrackProperties)
+	}
+	p.line(time.Now(), "track status %v: largest object %s, expires %s, track properties: %s", name, largest, expires, trackProperties)
+}
+
+// fetchSummary prints a FETCH's totals.
+func (p *printer) fetchSummary(requestID uint64, view *fillView) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	elapsed := time.Since(p.start)
+	fmt.Fprintf(p.out, "summary: %s (%d bytes) in %s over %.2fs; streams: %d seen; dropped: %d\n",
+		plural(view.objects, "object"), view.bytes, plural(view.groups, "group"), elapsed.Seconds(),
+		p.fetchStreams[streamKey{p.connection, requestID}], p.dropped)
+}
+
 // fillEnded prints how a fill ended. The context ending (we stopped
 // printing) isn't worth a line.
 func (p *printer) fillEnded(view *fillView, err error) {
@@ -412,7 +644,7 @@ func (p *printer) fillEnded(view *fillView, err error) {
 	case errors.Is(err, io.EOF):
 		p.line(now, "  %s complete: %s", view.tag, plural(view.objects, "object"))
 	case errors.Is(err, relay.ErrNoFillStream):
-		p.line(now, "  no %s stream (the fill range was empty)", view.tag)
+		p.line(now, "  no %s stream arrived", view.tag) // a fill's range was empty, or a FETCH stream was reset before its header
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 	case isReset:
 		p.line(now, "  %s reset by the relay: %v (%#x) after %s", view.tag, wire.StreamErrorCode(code), code, plural(view.objects, "object"))
@@ -547,8 +779,13 @@ func (p *printer) summary() {
 	if len(p.fills) > 0 {
 		fill = fmt.Sprintf("; fill: %s", plural(fillObjects, "object"))
 	}
-	fmt.Fprintf(p.out, "summary: %s (%d bytes) in %s over %.2fs, %.2f objects/s%s; streams: %s; dropped: %d\n",
-		plural(p.objects, "object"), p.bytes, plural(p.groups, "group"), elapsed.Seconds(), rate, fill, streams, p.dropped)
+	latency := ""
+	if p.latencies > 0 {
+		latency = fmt.Sprintf("; latency min/avg/max %s/%s/%s", formatLatency(p.latencyMin),
+			formatLatency(p.latencySum/time.Duration(p.latencies)), formatLatency(p.latencyMax))
+	}
+	fmt.Fprintf(p.out, "summary: %s (%d bytes) in %s over %.2fs, %.2f objects/s%s; streams: %s; dropped: %d%s\n",
+		plural(p.objects, "object"), p.bytes, plural(p.groups, "group"), elapsed.Seconds(), rate, fill, streams, p.dropped, latency)
 }
 
 // payloadText returns ` payload="…"` with the payload's first 32 bytes if
@@ -581,11 +818,26 @@ func formatProperties(encoded []byte) string {
 	if len(encoded) == 0 {
 		return "none"
 	}
+	pairs, err := decodePairs(encoded)
+	if err != nil {
+		return fmt.Sprintf("<malformed: %d bytes>", len(encoded))
+	}
+	return formatPairs(pairs)
+}
+
+// decodePairs decodes encoded properties.
+func decodePairs(encoded []byte) (wire.KeyValues, error) {
 	decoder := wire.NewDecoder(encoded)
 	pairs := decoder.KeyValuesRest()
 	if err := decoder.Finish(); err != nil {
-		return fmt.Sprintf("<malformed: %d bytes>", len(encoded))
+		return nil, err
 	}
+	return pairs, nil
+}
+
+// formatPairs lists pairs as type=value: varints for even types, a byte
+// count for odd ones.
+func formatPairs(pairs wire.KeyValues) string {
 	parts := make([]string, len(pairs))
 	for index, pair := range pairs {
 		if pair.Odd() {

@@ -1,9 +1,14 @@
-// Command moqcli is a MOQT test subscriber: it connects to a relay over
-// native QUIC or WebTransport, subscribes to one track, and prints every
-// object it receives.
+// Command moqcli is a MOQT test client: it connects to a relay over native
+// QUIC or WebTransport and subscribes to one track (the default, or
+// "subscribe"), printing every object it receives, fetches a range of one
+// ("fetch"), asks for its status ("track-status"), or lists the namespaces
+// under a prefix ("namespaces").
 //
 //	go run ./cmd/relay -dev-cert -counter
 //	go run ./cmd/moqcli -insecure -track moqt-relay/counter
+//	go run ./cmd/moqcli fetch -insecure -track moqt-relay/counter -from 1798065255,0
+//	go run ./cmd/moqcli track-status -insecure -track moqt-relay/counter
+//	go run ./cmd/moqcli namespaces -insecure -prefix bbb
 package main
 
 import (
@@ -57,6 +62,7 @@ type config struct {
 	count        int  // stop after this many objects; 0: until the subscription ends
 	verbose      bool // also print data stream events
 	groups       bool // print a line per group instead of per object
+	msf          bool // decode LOC properties and catalog objects
 	// fill asks for a fill of the last fillGroups groups (Relative Start:
 	// 1 is the current group).
 	fill           bool
@@ -73,40 +79,99 @@ type config struct {
 	// returning whether it is WebTransport and a func that releases the
 	// dialer. main sets it to dialURI; tests map URIs to loopback pairs.
 	dial func(ctx context.Context, uri string) (transport moqtransport.Session, webTransport bool, release func(), err error)
+
+	// fetch makes this a FETCH ("moqcli fetch") of fetchFilter (nil: the
+	// whole track), newest group first with fetchDescending.
+	fetch           bool
+	fetchFilter     *wire.LocationFilter
+	fetchDescending bool
+	// trackStatus makes this a TRACK_STATUS ("moqcli track-status").
+	trackStatus bool
+	// namespaces makes this a SUBSCRIBE_NAMESPACE ("moqcli namespaces") for
+	// namespacePrefix, printing for namespacesFor (0: until stopped).
+	namespaces      bool
+	namespacePrefix wire.Namespace
+	namespacesFor   time.Duration
 }
 
 func main() {
-	addr := flag.String("addr", "localhost:4443", "relay address (host:port)")
-	webTransport := flag.Bool("webtransport", false, "connect over WebTransport instead of native QUIC")
-	path := flag.String("path", "/moq", "WebTransport path")
-	insecure := flag.Bool("insecure", false, "skip certificate verification (for the relay's -dev-cert)")
-	trackName := flag.String("track", "moqt-relay/counter", "track: namespace fields and name, separated by /")
-	filter := flag.String("filter", "next", "location filter: none, next (Next Object), group (Next Group), absolute:GROUP,OBJECT")
-	priority := flag.Uint("priority", 128, "SUBSCRIBER_PRIORITY (0 is highest)")
-	count := flag.Int("count", 0, "stop after this many objects (0: until the subscription ends)")
-	verbose := flag.Bool("v", false, "also print data stream events (opened, FIN, reset or stopped with its code)")
-	groups := flag.Bool("groups", false, "print one line per group (objects, bytes, how long it took to arrive, End of Group) instead of one per object; for media tracks")
-	fill := flag.Int("fill", -1, "also fill the last N groups from the relay's cache (1: the current group from its start; with -filter next, each object once)")
-	fillDescending := flag.Bool("fill-descending", false, "deliver the fill newest group first")
-	followGoaway := flag.Bool("follow-goaway", false, "on GOAWAY, re-subscribe from Next Object (on the same session, or reconnecting to the New Session URI), then cancel the old subscription")
-	flag.Parse()
-
-	cfg := config{addr: *addr, webTransport: *webTransport, path: *path, insecure: *insecure, count: *count, verbose: *verbose, groups: *groups,
-		fill: *fill >= 0, fillDescending: *fillDescending, commands: os.Stdin, followGoaway: *followGoaway}
-	if cfg.fill {
-		cfg.fillGroups = uint64(*fill)
+	args := os.Args[1:]
+	command := "subscribe"
+	if len(args) > 0 && (args[0] == "subscribe" || args[0] == "fetch" || args[0] == "track-status" || args[0] == "namespaces") {
+		command, args = args[0], args[1:]
 	}
+	flags := flag.NewFlagSet("moqcli "+command, flag.ExitOnError)
+	addr := flags.String("addr", "localhost:4443", "relay address (host:port)")
+	webTransport := flags.Bool("webtransport", false, "connect over WebTransport instead of native QUIC")
+	path := flags.String("path", "/moq", "WebTransport path")
+	insecure := flags.Bool("insecure", false, "skip certificate verification (for the relay's -dev-cert)")
+	trackName := flags.String("track", "moqt-relay/counter", "track: namespace fields and name, separated by /")
+	priority := flags.Uint("priority", 128, "SUBSCRIBER_PRIORITY (0 is highest)")
+	verbose := flags.Bool("v", false, "also print data stream events (opened, FIN, reset or stopped with its code)")
+	msfFlag := flags.Bool("msf", false, "decode MSF/LOC: pretty-print catalog objects (validated), and show media objects' keyframes and latency (arrival − LOC TIMESTAMP; includes clock skew across machines)")
+	groups := flags.Bool("groups", false, "print one line per group (objects, bytes, how long it took to arrive, End of Group) instead of one per object; for media tracks")
+	// subscribe
+	var filter *string
+	var count, fill *int
+	var fillDescending, followGoaway *bool
+	// namespaces
+	var prefix *string
+	var namespacesFor *time.Duration
+	// fetch
+	var from, to *string
+	var groupEnd *int
+	var descending *bool
+	switch command {
+	case "track-status": // only the shared flags
+	case "namespaces":
+		prefix = flags.String("prefix", "", "namespace prefix: fields separated by / (empty: all namespaces)")
+		namespacesFor = flags.Duration("for", time.Second, "how long to print (there's no end-of-initial-set marker); 0: until interrupted or quit")
+	case "fetch":
+		from = flags.String("from", "", "start location GROUP,OBJECT (none: {0,0})")
+		to = flags.String("to", "", "end location GROUP,OBJECT, inclusive (none: Largest Object)")
+		groupEnd = flags.Int("group-end", -1, "with -from G,O: end at the end of group G+N (Absolute Start with group end)")
+		descending = flags.Bool("descending", false, "newest group first (objects ascending within each)")
+	default:
+		filter = flags.String("filter", "next", "location filter: none, next (Next Object), group (Next Group), absolute:GROUP,OBJECT")
+		count = flags.Int("count", 0, "stop after this many objects (0: until the subscription ends)")
+		fill = flags.Int("fill", -1, "also fill the last N groups from the relay's cache (1: the current group from its start; with -filter next, each object once)")
+		fillDescending = flags.Bool("fill-descending", false, "deliver the fill newest group first")
+		followGoaway = flags.Bool("follow-goaway", false, "on GOAWAY, re-subscribe from Next Object (on the same session, or reconnecting to the New Session URI), then cancel the old subscription")
+	}
+	_ = flags.Parse(args) // ExitOnError
+
+	cfg := config{addr: *addr, webTransport: *webTransport, path: *path, insecure: *insecure, verbose: *verbose, groups: *groups, msf: *msfFlag}
 	var err error
 	if cfg.track, err = parseTrack(*trackName); err != nil {
-		log.Fatal(err)
-	}
-	if cfg.filter, err = parseFilter(*filter); err != nil {
 		log.Fatal(err)
 	}
 	if *priority > 255 {
 		log.Fatal("-priority must be 0–255")
 	}
 	cfg.priority = uint8(*priority)
+	switch command {
+	case "track-status":
+		cfg.trackStatus = true
+	case "namespaces":
+		cfg.namespaces, cfg.namespacesFor, cfg.commands = true, *namespacesFor, os.Stdin
+		if cfg.namespacePrefix, err = parseNamespace(*prefix); err != nil {
+			log.Fatal(err)
+		}
+	case "fetch":
+		cfg.fetch, cfg.fetchDescending = true, *descending
+		if cfg.fetchFilter, err = parseFetchRange(*from, *to, *groupEnd); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		cfg.count, cfg.commands, cfg.followGoaway = *count, os.Stdin, *followGoaway
+		cfg.fill, cfg.fillDescending = *fill >= 0, *fillDescending
+		if cfg.fill {
+			cfg.fillGroups = uint64(*fill)
+		}
+		if cfg.filter, err = parseFilter(*filter); err != nil {
+			log.Fatal(err)
+		}
+	}
 	cfg.dial = func(ctx context.Context, uri string) (moqtransport.Session, bool, func(), error) {
 		return dialURI(ctx, cfg, uri)
 	}
@@ -118,13 +183,22 @@ func main() {
 	}
 }
 
-// run connects and subscribes.
+// run connects, then subscribes, fetches, asks for the track's status, or
+// lists namespaces.
 func run(ctx context.Context, cfg config, out io.Writer) error {
 	transport, closeTransport, err := dial(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer closeTransport()
+	switch {
+	case cfg.namespaces:
+		return namespaces(ctx, transport, cfg, out)
+	case cfg.trackStatus:
+		return trackStatus(ctx, transport, cfg, out)
+	case cfg.fetch:
+		return fetch(ctx, transport, cfg, out)
+	}
 	return subscribe(ctx, transport, cfg, out)
 }
 
@@ -178,7 +252,7 @@ func dialURI(ctx context.Context, cfg config, uri string) (moqtransport.Session,
 // subscription ends, cfg.count objects have arrived, or ctx ends; then a
 // summary. GOAWAYs are printed and, with followGoaway, followed.
 func subscribe(ctx context.Context, transport moqtransport.Session, cfg config, out io.Writer) error {
-	output := newPrinter(out, cfg.verbose, cfg.groups)
+	output := newPrinter(out, cfg)
 	conn := connect(ctx, transport, cfg.webTransport, func() {}, cfg, output, 0) // run releases the first dialer
 	connections := []*connection{conn}
 

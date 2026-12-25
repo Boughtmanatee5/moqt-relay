@@ -57,8 +57,8 @@ type FillEntry struct {
 	Arrived time.Time
 }
 
-// Fill is a subscription's fill as it arrives: the entries of its fill
-// stream in stream order, for one consumer. The Receiver pushes entries
+// Fill is a subscription's fill, or a FETCH's response, as it arrives: the
+// entries of its FETCH stream in stream order, for one consumer. The Receiver pushes entries
 // without ever blocking, since a stream left unread holds connection
 // flow-control credit; the queue is bounded by the publisher's cache window.
 //
@@ -75,11 +75,23 @@ type Fill struct {
 	end     error // once ended: io.EOF for a FIN, or why it ended
 	ended   bool
 	changed chan struct{} // closed and replaced on every push and on finish
+	done    chan struct{} // closed on finish
 }
 
 func newFill(order wire.GroupOrder) *Fill {
-	return &Fill{order: order, changed: make(chan struct{})}
+	return &Fill{order: order, changed: make(chan struct{}), done: make(chan struct{})}
 }
+
+// hasStream reports whether a stream has arrived for the fill.
+func (f *Fill) hasStream() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.claimed
+}
+
+// Done is closed once the fill has ended: its stream finished or failed,
+// or no stream will come. Entries may still be waiting for Next.
+func (f *Fill) Done() <-chan struct{} { return f.done }
 
 // claim reports whether this is the fill's first stream.
 func (f *Fill) claim() bool {
@@ -107,6 +119,7 @@ func (f *Fill) finish(err error) {
 		return
 	}
 	f.end, f.ended = err, true
+	close(f.done)
 	f.wake()
 }
 

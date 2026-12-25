@@ -145,8 +145,8 @@ type RangeFilter struct {
 
 // --- the parameter set ---
 
-// SubscriptionParams are the Message Parameters of SUBSCRIBE, REQUEST_UPDATE
-// and FILL_PARAMETERS (T§9.19). Has* (or a non-zero GroupOrder, a non-nil
+// SubscriptionParams are the Message Parameters of SUBSCRIBE, FETCH, TRACK_STATUS,
+// REQUEST_UPDATE and FILL_PARAMETERS (T§9.19). Has* (or a non-zero GroupOrder, a non-nil
 // Fill) says a parameter was present: REQUEST_UPDATE parameters are sticky,
 // so an absent one means "unchanged" (T§9.5), and defaults depend on the
 // message (SUBSCRIBER_PRIORITY 128, PAUSED 0, INCLUDE_PROPERTIES 1, ...).
@@ -162,7 +162,7 @@ type SubscriptionParams struct {
 	AuthTokens            [][]byte
 	RendezvousTimeout     uint64 // ms; SUBSCRIBE only
 	HasRendezvousTimeout  bool
-	FillTimeout           uint64 // ms; inside FILL_PARAMETERS only
+	FillTimeout           uint64 // ms; FETCH, and inside FILL_PARAMETERS
 	HasFillTimeout        bool
 	Paused                bool
 	HasPaused             bool
@@ -180,7 +180,7 @@ type SubscriptionParams struct {
 	HasNewGroupRequest      bool
 	TrackNamespacePrefix    Namespace // REQUEST_UPDATE for SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS
 	HasTrackNamespacePrefix bool
-	IncludeProperties       bool // SUBSCRIBE only
+	IncludeProperties       bool // SUBSCRIBE, FETCH and TRACK_STATUS
 	HasIncludeProperties    bool
 }
 

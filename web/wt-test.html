@@ -15,10 +15,17 @@
 <body>
   <div id="status">Connecting…</div>
   <div id="detail"></div>
-  <script>
+  <script type="module">
+    // Connects, does SETUP, and checks a request is refused cleanly. The MOQT
+    // codecs are shared with debug.html (moqt.js).
+    import {
+      StreamReader, readMessage, encodeSetup, describeOptions, encodeSubscribe, decodeRequestError,
+      decodeGoaway, fetchCertificateHash, MSG, FILTER,
+    } from "./moqt.js";
+
     // Override with ?relay=localhost:4443
     const params = new URLSearchParams(location.search);
-    const relay = params.get("relay") || "localhost:4443";
+    const relay = params.get("relay") || location.host || "localhost:4443";
     // ?hold=1 keeps the session open after the tests and waits for the relay's GOAWAY.
     const hold = params.get("hold") === "1";
     const statusEl = document.getElementById("status");
@@ -42,130 +49,6 @@
       ]);
     }
 
-    function concat(...parts) {
-      const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-      let off = 0;
-      for (const p of parts) { out.set(p, off); off += p.length; }
-      return out;
-    }
-
-    // --- MOQT vi64 (draft-ietf-moq-transport-23 §8.1) ---
-    // The number of leading 1 bits in the first byte gives the length (1-9
-    // bytes); the remaining bits are the value, big-endian. Not the QUIC varint.
-    // Values are BigInt so all 64 bits fit.
-
-    function vi64Len(v) {
-      for (let n = 1; n < 9; n++) if (v < (1n << BigInt(7 * n))) return n;
-      return 9;
-    }
-
-    function encodeVi64(value) {
-      const v = BigInt(value);
-      const n = vi64Len(v);
-      const out = new Uint8Array(n);
-      if (n === 9) {
-        out[0] = 0xff;
-        for (let i = 0; i < 8; i++) out[8 - i] = Number((v >> BigInt(8 * i)) & 0xffn);
-        return out;
-      }
-      for (let i = 0; i < n; i++) out[n - 1 - i] = Number((v >> BigInt(8 * i)) & 0xffn);
-      out[0] |= (0xff << (9 - n)) & 0xff; // n-1 ones, then a zero
-      return out;
-    }
-
-    function lenFromFirst(first) {
-      let n = 1;
-      while (n < 9 && (first & (0x80 >> (n - 1)))) n++;
-      return n;
-    }
-
-    // decodeVi64 decodes from buf at off; returns {value, n} or null if truncated.
-    function decodeVi64(buf, off) {
-      if (off >= buf.length) return null;
-      const n = lenFromFirst(buf[off]);
-      if (off + n > buf.length) return null;
-      let v = n < 9 ? BigInt(buf[off] & (0xff >> n)) : 0n;
-      for (let i = 1; i < n; i++) v = (v << 8n) | BigInt(buf[off + i]);
-      return { value: v, n };
-    }
-
-    // StreamReader reads vi64s and byte runs from a ReadableStream.
-    class StreamReader {
-      constructor(readable) { this.r = readable.getReader(); this.buf = new Uint8Array(0); }
-      async fill(min) {
-        while (this.buf.length < min) {
-          const { value, done } = await this.r.read();
-          if (done) throw new Error("stream ended early");
-          this.buf = concat(this.buf, value);
-        }
-      }
-      async vi64() {
-        await this.fill(1);
-        const n = lenFromFirst(this.buf[0]);
-        await this.fill(n);
-        const { value } = decodeVi64(this.buf, 0);
-        this.buf = this.buf.subarray(n);
-        return value;
-      }
-      async bytes(n) {
-        await this.fill(n);
-        const out = this.buf.slice(0, n);
-        this.buf = this.buf.subarray(n);
-        return out;
-      }
-    }
-
-    // --- SETUP (§9.1): Type 0x2F00, Length, then Setup Options as KVPs ---
-
-    const MSG_SETUP = 0x2F00n;
-    const OPTION_NAMES = {
-      0x01n: "PATH", 0x03n: "AUTHORIZATION_TOKEN", 0x04n: "MAX_AUTH_TOKEN_CACHE_SIZE",
-      0x05n: "AUTHORITY", 0x06n: "MAX_FILTER_RANGES", 0x07n: "MOQT_IMPLEMENTATION",
-      0x08n: "MAX_REQUEST_UPDATES", 0x09n: "MAX_CONTROL_MESSAGE_SIZE",
-    };
-
-    // encodeSetup builds a SETUP message with one option: MOQT_IMPLEMENTATION.
-    function encodeSetup(implementation) {
-      const impl = new TextEncoder().encode(implementation);
-      // KVP (§8.3): type delta from 0 is 7 (odd, so length + bytes).
-      const body = concat(encodeVi64(0x07), encodeVi64(impl.length), impl);
-      return concat(encodeVi64(MSG_SETUP), encodeVi64(body.length), body);
-    }
-
-    // decodeOptions parses Setup Options (delta-encoded KVPs) for display.
-    function decodeOptions(body) {
-      const out = [];
-      let off = 0, type = 0n;
-      while (off < body.length) {
-        const delta = decodeVi64(body, off);
-        if (!delta) throw new Error("truncated option type");
-        off += delta.n;
-        type += delta.value;
-        const name = OPTION_NAMES[type] || `unknown(0x${type.toString(16)})`;
-        if (type % 2n === 0n) { // even: a vi64 value
-          const v = decodeVi64(body, off);
-          if (!v) throw new Error(`truncated value for ${name}`);
-          off += v.n;
-          out.push(`${name} = ${v.value}`);
-        } else { // odd: length + bytes
-          const len = decodeVi64(body, off);
-          if (!len) throw new Error(`truncated length for ${name}`);
-          off += len.n;
-          const end = off + Number(len.value);
-          if (end > body.length) throw new Error(`truncated value for ${name}`);
-          const bytes = body.subarray(off, end);
-          off = end;
-          if (type === 0x09n) { // MAX_CONTROL_MESSAGE_SIZE: a vi64 inside the bytes
-            const v = decodeVi64(bytes, 0);
-            out.push(`${name} = ${v ? v.value : "(malformed)"}`);
-          } else {
-            out.push(`${name} = "${new TextDecoder().decode(bytes)}"`);
-          }
-        }
-      }
-      return out;
-    }
-
     // setupExchange sends our SETUP on a new control stream and reads the
     // relay's SETUP from the first incoming unidirectional stream. Our
     // control stream stays open: closing it would end the session (§6.3).
@@ -173,151 +56,80 @@
       const ctrl = await wt.createUnidirectionalStream();
       const writer = ctrl.getWriter();
       await writer.write(encodeSetup("wt-test-page"));
-
       const incoming = wt.incomingUnidirectionalStreams.getReader();
       const { value: stream, done } = await incoming.read();
       if (done) throw new Error("no control stream from relay");
-      const r = new StreamReader(stream);
-      const type = await r.vi64();
-      if (type !== MSG_SETUP) throw new Error(`first uni stream type 0x${type.toString(16)}, want SETUP 0x2f00`);
-      const len = await r.vi64();
-      const body = await r.bytes(Number(len));
-      return { writer, ctrlIn: r, options: decodeOptions(body) };
+      const ctrlIn = new StreamReader(stream);
+      const { type, body } = await readMessage(ctrlIn);
+      if (type !== MSG.SETUP) throw new Error(`first message 0x${type.toString(16)}, want SETUP 0x2f00`);
+      return { writer, ctrlIn, options: describeOptions(body) };
     }
 
-    // --- GOAWAY (§9.2): Type 0x10, Length, New Session URI (length + bytes), Timeout ---
-
-    const MSG_GOAWAY = 0x10n;
-
-    // waitGoaway reads the next message on the relay's control stream, which
-    // must be GOAWAY (the only message allowed after SETUP).
-    async function waitGoaway(ctrlIn) {
-      const type = await ctrlIn.vi64();
-      if (type !== MSG_GOAWAY) throw new Error(`control message 0x${type.toString(16)}, want GOAWAY 0x10`);
-      const body = await ctrlIn.bytes(Number(await ctrlIn.vi64()));
-      const uriLen = decodeVi64(body, 0);
-      if (!uriLen) throw new Error("truncated GOAWAY");
-      const uriEnd = uriLen.n + Number(uriLen.value);
-      if (uriEnd > body.length) throw new Error("truncated GOAWAY URI");
-      const timeout = decodeVi64(body, uriEnd);
-      if (!timeout) throw new Error("truncated GOAWAY timeout");
-      return { uri: new TextDecoder().decode(body.subarray(uriLen.n, uriEnd)), timeoutMs: timeout.value };
-    }
-
-    // --- Request stream (§6.4.2): SUBSCRIBE, expect REQUEST_ERROR + FIN ---
-
-    const MSG_SUBSCRIBE = 0x03n;
-    const MSG_REQUEST_ERROR = 0x05n;
-    const REQUEST_ERROR_NAMES = {
-      0x0n: "INTERNAL_ERROR", 0x1n: "UNAUTHORIZED", 0x2n: "TIMEOUT", 0x3n: "NOT_SUPPORTED",
-      0x6n: "GOING_AWAY", 0x9n: "EXCESSIVE_LOAD", 0x10n: "DOES_NOT_EXIST", 0x11n: "INVALID_RANGE",
-      0x36n: "INVALID_FILTER",
-    };
-
-    // encodeSubscribe builds SUBSCRIBE (§9.7) for bbb/video, the same bytes as
-    // the Go wire tests' walkthrough example.
-    function encodeSubscribe(requestId) {
-      const enc = new TextEncoder();
-      const body = concat(
-        encodeVi64(requestId),
-        encodeVi64(1), encodeVi64(3), enc.encode("bbb"), // Track Namespace: 1 field
-        encodeVi64(5), enc.encode("video"),              // Track Name
-        encodeVi64(2),                                   // Number of Parameters
-        new Uint8Array([0x20, 0x40]),                    // SUBSCRIBER_PRIORITY (uint8) 64
-        new Uint8Array([0x01, 0x05]),                    // LOCATION_FILTER: Next Object
-      );
-      return concat(encodeVi64(MSG_SUBSCRIBE), encodeVi64(body.length), body);
-    }
-
-    // subscribeRejected opens a request stream, sends SUBSCRIBE and FIN, then
-    // reads the relay's REQUEST_ERROR (§9.4) and checks the relay FINs after it.
+    // subscribeRejected subscribes to a track no relay publishes, sends FIN,
+    // and checks the relay answers REQUEST_ERROR (§9.4) and then FINs.
     async function subscribeRejected(wt) {
       const stream = await wt.createBidirectionalStream();
       const writer = stream.writable.getWriter();
-      await writer.write(encodeSubscribe(0)); // a client's first Request ID is 0
+      // A client's first Request ID is 0.
+      await writer.write(encodeSubscribe(0, ["bbb"], "nope", { priority: 64, filter: { type: FILTER.NEXT_OBJECT } }));
       await writer.close();
-
       const r = new StreamReader(stream.readable);
-      const type = await r.vi64();
-      if (type !== MSG_REQUEST_ERROR) throw new Error(`reply type 0x${type.toString(16)}, want REQUEST_ERROR 0x5`);
-      const body = await r.bytes(Number(await r.vi64()));
-
-      let off = 0;
-      const next = () => {
-        const v = decodeVi64(body, off);
-        if (!v) throw new Error("truncated REQUEST_ERROR");
-        off += v.n;
-        return v.value;
-      };
-      const code = next();
-      const retry = next();
-      const reasonLen = Number(next());
-      if (off + reasonLen > body.length) throw new Error("truncated reason phrase");
-      const reason = new TextDecoder().decode(body.subarray(off, off + reasonLen));
-
+      const { type, body } = await readMessage(r);
+      if (type !== MSG.REQUEST_ERROR) throw new Error(`reply type 0x${type.toString(16)}, want REQUEST_ERROR 0x5`);
       // The relay sends FIN after REQUEST_ERROR (§6.4.2.3): nothing else may follow.
-      if (r.buf.length > 0) throw new Error("bytes after REQUEST_ERROR");
-      const { done } = await r.r.read();
-      if (!done) throw new Error("bytes after REQUEST_ERROR");
-
-      return { code, name: REQUEST_ERROR_NAMES[code] || `unknown(0x${code.toString(16)})`, retry, reason };
+      if (!(await r.atEnd())) throw new Error("bytes after REQUEST_ERROR");
+      return decodeRequestError(body);
     }
 
-    (async () => {
-      let hashB64 = "";
-      try {
-        const res = await fetch(`http://${relay}/certificate.sha256`, { cache: "no-store" });
-        if (!res.ok) throw new Error(`hash fetch: HTTP ${res.status}`);
-        hashB64 = (await res.text()).trim();
-        const hash = Uint8Array.from(atob(hashB64), c => c.charCodeAt(0));
+    let hashB64 = "";
+    try {
+      const hash = await fetchCertificateHash(relay);
+      hashB64 = hash.base64;
+      const wt = new WebTransport(`https://${relay}/moq`, {
+        serverCertificateHashes: [{ algorithm: "sha-256", value: hash.bytes }],
+        protocols: ["moqt-23"], // sent as WT-Available-Protocols
+      });
+      wt.closed.catch(() => {});
+      await withTimeout(wt.ready, 5000, "connect");
+      setStatus(true, "Connected");
+      log(`https://${relay}/moq`);
+      log(`cert sha-256: ${hashB64}`);
+      log(`protocol: ${wt.protocol || "(none negotiated)"}`);
+      if (wt.protocol !== "moqt-23") throw new Error(`expected protocol moqt-23, got "${wt.protocol}"`);
 
-        const wt = new WebTransport(`https://${relay}/moq`, {
-          serverCertificateHashes: [{ algorithm: "sha-256", value: hash }],
-          protocols: ["moqt-23"], // sent as WT-Available-Protocols
-        });
-        wt.closed.catch(() => {});
-        await withTimeout(wt.ready, 5000, "connect");
-        setStatus(true, "Connected");
-        log(`https://${relay}/moq`);
-        log(`cert sha-256: ${hashB64}`);
-        log(`protocol: ${wt.protocol || "(none negotiated)"}`);
-        if (wt.protocol !== "moqt-23") throw new Error(`expected protocol moqt-23, got "${wt.protocol}"`);
+      const { options, ctrlIn } = await withTimeout(setupExchange(wt), 5000, "SETUP exchange");
+      log("relay SETUP:");
+      for (const o of options) log(`  ${o}`);
+      if (options.length === 0) log("  (no options: all defaults)");
+      setStatus(true, "SETUP OK");
 
-        const { options, ctrlIn } = await withTimeout(setupExchange(wt), 5000, "SETUP exchange");
-        log("relay SETUP:");
-        for (const o of options) log(`  ${o}`);
-        if (options.length === 0) log("  (no options: all defaults)");
-        setStatus(true, "SETUP OK");
+      log("sent SUBSCRIBE bbb/nope (request 0)");
+      const rej = await withTimeout(subscribeRejected(wt), 5000, "SUBSCRIBE");
+      log(`REQUEST_ERROR: ${rej.name} (0x${rej.code.toString(16)}), retry ${rej.retry}, "${rej.reason}", then FIN`);
+      if (rej.name !== "DOES_NOT_EXIST") throw new Error(`expected DOES_NOT_EXIST, got ${rej.name}`);
+      setStatus(true, "SETUP + Request OK");
 
-        log("sent SUBSCRIBE bbb/video (request 0)");
-        const rej = await withTimeout(subscribeRejected(wt), 5000, "SUBSCRIBE");
-        log(`REQUEST_ERROR: ${rej.name} (0x${rej.code.toString(16)}), retry ${rej.retry}, "${rej.reason}", then FIN`);
-        // The relay serves SUBSCRIBE now (Phase 6), but bbb/video isn't
-        // published until Phase 7, so it isn't in the cache yet.
-        if (rej.name !== "DOES_NOT_EXIST") throw new Error(`expected DOES_NOT_EXIST, got ${rej.name}`);
-        setStatus(true, "SETUP + Request OK");
-
-        if (hold) {
-          // Graceful shutdown test: stay connected until the relay sends GOAWAY
-          // (press Ctrl-C on the relay), then leave the way a client should.
-          setStatus(true, "Holding: Ctrl-C the relay");
-          log("holding the session open; waiting for GOAWAY…");
-          const g = await waitGoaway(ctrlIn); // no timeout: waits as long as it takes
-          log(`GOAWAY: uri "${g.uri || "(same URL)"}", timeout ${g.timeoutMs} ms`);
-          wt.close({ closeCode: 0, reason: "moving after GOAWAY" });
-          const info = await wt.closed;
-          log(`closed: code ${info.closeCode}, "${info.reason}"`);
-          setStatus(true, "GOAWAY OK");
-          return;
-        }
-
+      if (hold) {
+        // Graceful shutdown test: stay connected until the relay sends GOAWAY
+        // (press Ctrl-C on the relay), then leave the way a client should.
+        setStatus(true, "Holding: Ctrl-C the relay");
+        log("holding the session open; waiting for GOAWAY…");
+        const { type, body } = await readMessage(ctrlIn); // no timeout: waits as long as it takes
+        if (type !== MSG.GOAWAY) throw new Error(`control message 0x${type.toString(16)}, want GOAWAY 0x10`);
+        const g = decodeGoaway(body);
+        log(`GOAWAY: uri "${g.uri || "(same URL)"}", timeout ${g.timeoutMs} ms`);
+        wt.close({ closeCode: 0, reason: "moving after GOAWAY" });
+        const info = await wt.closed;
+        log(`closed: code ${info.closeCode}, "${info.reason}"`);
+        setStatus(true, "GOAWAY OK");
+      } else {
         wt.close({ closeCode: 0, reason: "test done" });
-      } catch (err) {
-        setStatus(false, "Test Failed");
-        log(`error: ${err && err.message ? err.message : err}`);
-        if (!hashB64) log("cert sha-256: (not fetched)");
       }
-    })();
+    } catch (err) {
+      setStatus(false, "Test Failed");
+      log(`error: ${err && err.message ? err.message : err}`);
+      if (!hashB64) log("cert sha-256: (not fetched)");
+    }
   </script>
 </body>
 </html>

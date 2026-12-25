@@ -46,9 +46,12 @@ type PublisherConfig struct {
 	// and has been looping since. Zero means the Unix epoch.
 	Epoch time.Time
 	// Properties, if set, returns each object's encoded Object Properties
-	// (Phase 8: LOC's TIMESTAMP and keyframe marking). nil: none.
+	// (LOC's TIMESTAMP and frame marking: msf.PublisherConfig). nil: none.
 	Properties func(Frame) []byte
-	Clock      Clock // nil: the system clock
+	// TrackProperties, if set, returns each track's encoded Track Properties
+	// (LOC's VIDEO_CONFIG and AUDIO_CONFIG), sent in SUBSCRIBE_OK. nil: none.
+	TrackProperties func(Kind) []byte
+	Clock           Clock // nil: the system clock
 }
 
 // Frame is what Properties is told about an object.
@@ -111,10 +114,14 @@ func NewPublisher(loaded *Media, cache *track.Cache, cfg PublisherConfig) (*Publ
 	}
 	publisher := &Publisher{media: loaded, cfg: cfg, clock: cfg.Clock, epoch: epoch.Round(0), properties: cfg.Properties}
 	for _, t := range []struct {
-		name   string
+		kind   Kind
 		target **track.Track
-	}{{"video", &publisher.video}, {"audio", &publisher.audio}} {
-		cached, err := track.New(wire.FullTrackName{Namespace: cfg.Namespace, Name: []byte(t.name)}, nil, cfg.Track)
+	}{{Video, &publisher.video}, {Audio, &publisher.audio}} {
+		var properties []byte
+		if cfg.TrackProperties != nil {
+			properties = cfg.TrackProperties(t.kind)
+		}
+		cached, err := track.New(wire.FullTrackName{Namespace: cfg.Namespace, Name: []byte(t.kind.String())}, properties, cfg.Track)
 		if err != nil {
 			return nil, err
 		}
