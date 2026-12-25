@@ -3,8 +3,10 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
@@ -48,19 +50,16 @@ func laterLocation(a, b wire.Location) wire.Location {
 	return a
 }
 
-// resolveFilter turns a subscription's LOCATION_FILTER into where its
-// cursor starts and the last Location it includes (nil: open-ended),
-// against Largest Object at the time of the SUBSCRIBE (T§3.3.1, T§9.19.9).
-//
-// A subscription delivers newly published objects (T§3): the start is
-// never before Next Object. Earlier objects come from a fill (step 3) or
-// FETCH. So Relative Start N≥1 and an Absolute Start in the past both start
-// at Next Object, and Relative Start 0 at the Next Group.
-func resolveFilter(filter wire.LocationFilter, largest wire.Location, hasLargest bool) (start wire.Location, end *wire.Location, err error) {
-	next := nextObject(largest, hasLargest)
+// filterStart returns where a LOCATION_FILTER starts (T§9.19.9), against
+// Largest Object, without clamping to Next Object: {0,0} for no filter,
+// Next Object for Next Object, {Largest.Group + 1 − StartGroup, 0} for
+// Relative Start (within the Group ID range), and the given start for the
+// Absolute types.
+func filterStart(filter wire.LocationFilter, largest wire.Location, hasLargest bool) wire.Location {
 	switch filter.Type {
+	case wire.FilterNextObject:
+		return nextObject(largest, hasLargest)
 	case wire.FilterRelativeStart:
-		// {Largest.Group + 1 − StartGroup, 0}, clamped to the Group ID range.
 		var base uint64
 		if hasLargest {
 			base = largest.Group
@@ -68,26 +67,48 @@ func resolveFilter(filter wire.LocationFilter, largest wire.Location, hasLargest
 				base++
 			}
 		}
-		group := uint64(0)
 		if filter.StartGroup < base {
-			group = base - filter.StartGroup
+			return wire.Location{Group: base - filter.StartGroup}
 		}
-		return laterLocation(wire.Location{Group: group}, next), nil, nil
-	case wire.FilterAbsoluteStart:
-		return laterLocation(wire.Location{Group: filter.StartGroup, Object: filter.StartObject}, next), nil, nil
-	case wire.FilterAbsoluteStartGroupEnd:
-		start := wire.Location{Group: filter.StartGroup, Object: filter.StartObject}
-		last := wire.Location{Group: filter.StartGroup + filter.EndGroupDelta, Object: math.MaxUint64} // the codec rejects overflow
-		return laterLocation(start, next), &last, nil
-	case wire.FilterAbsoluteRange:
-		start := wire.Location{Group: filter.StartGroup, Object: filter.StartObject}
-		last := wire.Location{Group: filter.StartGroup + filter.EndGroupDelta, Object: filter.EndObject}
-		if last.Less(start) {
-			return wire.Location{}, nil, errInvalidRange
-		}
-		return laterLocation(start, next), &last, nil
+		return wire.Location{}
+	case wire.FilterAbsoluteStart, wire.FilterAbsoluteStartGroupEnd, wire.FilterAbsoluteRange:
+		return wire.Location{Group: filter.StartGroup, Object: filter.StartObject}
 	}
-	return next, nil, nil // None, Next Object, or no filter
+	return wire.Location{} // None, or no filter
+}
+
+// filterEnd returns the last Location a LOCATION_FILTER includes (nil:
+// open-ended), or errInvalidRange for an Absolute Range ending before it
+// starts.
+func filterEnd(filter wire.LocationFilter) (*wire.Location, error) {
+	switch filter.Type {
+	case wire.FilterAbsoluteStartGroupEnd:
+		last := wire.Location{Group: filter.StartGroup + filter.EndGroupDelta, Object: math.MaxUint64} // the codec rejects overflow
+		return &last, nil
+	case wire.FilterAbsoluteRange:
+		last := wire.Location{Group: filter.StartGroup + filter.EndGroupDelta, Object: filter.EndObject}
+		if last.Less(wire.Location{Group: filter.StartGroup, Object: filter.StartObject}) {
+			return nil, errInvalidRange
+		}
+		return &last, nil
+	}
+	return nil, nil
+}
+
+// resolveFilter turns a subscription's LOCATION_FILTER into where its
+// cursor starts and the last Location it includes (nil: open-ended),
+// against Largest Object at the time of the SUBSCRIBE (T§3.3.1, T§9.19.9).
+//
+// A subscription delivers newly published objects (T§3): the start is
+// never before Next Object. Earlier objects come from a fill or FETCH. So
+// Relative Start N≥1 and an Absolute Start in the past both start at Next
+// Object, and Relative Start 0 at the Next Group.
+func resolveFilter(filter wire.LocationFilter, largest wire.Location, hasLargest bool) (start wire.Location, end *wire.Location, err error) {
+	end, err = filterEnd(filter)
+	if err != nil {
+		return wire.Location{}, nil, err
+	}
+	return laterLocation(filterStart(filter, largest, hasLargest), nextObject(largest, hasLargest)), end, nil
 }
 
 // resolveFill turns a fill's LOCATION_FILTER into the range it covers, by
@@ -135,24 +156,119 @@ func resolveFill(filter wire.LocationFilter, largest wire.Location, hasLargest b
 	return from, to, true
 }
 
-// fillPlan is the fill stream a SUBSCRIBE asked for.
+// maxConcurrentFills caps a subscription's open fill streams. An update
+// asking for another is refused with EXCESSIVE_LOAD (T§9.19.15), which ends
+// the subscription (T§9.5.1).
+const maxConcurrentFills = 4
+
+// fillPlan is a fill stream to open.
 type fillPlan struct {
 	from, to wire.Location
 	order    wire.GroupOrder
 	priority uint8
 }
 
+// planFill returns the fill stream FILL_PARAMETERS ask for, or nil: none
+// asked for, or an empty range. Absent parameters take the subscription's
+// (T§9.19.15): its location filter, SUBSCRIBER_PRIORITY and group order.
+func planFill(fill *wire.SubscriptionParams, subscriptionFilter wire.LocationFilter, subscriptionPriority uint8,
+	subscriptionOrder wire.GroupOrder, largest wire.Location, hasLargest bool) *fillPlan {
+	if fill == nil {
+		return nil
+	}
+	filter := subscriptionFilter
+	if fill.HasLocationFilter {
+		filter = fill.LocationFilter
+	}
+	from, to, ok := resolveFill(filter, largest, hasLargest)
+	if !ok {
+		return nil
+	}
+	plan := &fillPlan{from: from, to: to, order: subscriptionOrder, priority: subscriptionPriority}
+	if fill.GroupOrder != 0 {
+		plan.order = fill.GroupOrder
+	}
+	if fill.HasSubscriberPriority {
+		plan.priority = fill.SubscriberPriority
+	}
+	return plan
+}
+
 // subscription is one SUBSCRIBE being served, from SUBSCRIBE_OK until it
-// ends.
+// ends. Its parameters change with REQUEST_UPDATE (T§9.5); every field is
+// used only by run's goroutine.
 type subscription struct {
 	peer    *Peer
 	request *session.Request
-	params  wire.SubscriptionParams
 	cached  *track.Track
 	alias   uint64
-	start   wire.Location
-	end     *wire.Location
-	fill    *fillPlan // nil: no fill stream
+
+	// The current parameters. Updates are sticky: an absent parameter
+	// keeps its value.
+	filter     wire.LocationFilter
+	end        *wire.Location
+	paused     bool
+	priority   uint8
+	timeouts   track.DeliveryTimeouts
+	groupOrder wire.GroupOrder // fills that don't name one use it
+
+	ctx          context.Context // the session's
+	sender       *Sender         // nil while paused, after the filter's end, or once stopped
+	cancelSender context.CancelFunc
+	senderDone   chan error
+	// retired are the Senders that have stopped: for Stream Count, and to
+	// stop their delivery timers when the subscriber goes.
+	retired []*Sender
+	// resumeAt is where a Sender restarted by a filter change continues:
+	// the previous Sender's position, so nothing it hadn't sent is lost.
+	resumeAt    wire.Location
+	fills       map[*fetchSender]context.CancelFunc
+	fillEnded   chan *fetchSender
+	fillsOpened uint64 // fill streams opened by fills that have finished
+
+	// goaway carries Peer.MoveSubscriptions' request to run (once).
+	goaway     chan goawayRequest
+	goawayOnce sync.Once
+}
+
+// goawayRequest asks a subscription to move (T§9.2).
+type goawayRequest struct {
+	uri     string
+	timeout time.Duration
+}
+
+// newSubscription returns a subscription with SUBSCRIBE's parameters and
+// their defaults (T§9.19): SUBSCRIBER_PRIORITY 128, not paused, no filter,
+// Ascending.
+func newSubscription(peer *Peer, req *session.Request, cached *track.Track, alias uint64, params wire.SubscriptionParams, end *wire.Location) *subscription {
+	sub := &subscription{
+		peer:       peer,
+		request:    req,
+		cached:     cached,
+		alias:      alias,
+		filter:     wire.LocationFilter{Type: wire.FilterNone},
+		end:        end,
+		paused:     params.Paused,
+		priority:   defaultSubscriberPriority,
+		groupOrder: wire.GroupOrderAscending,
+		timeouts: track.DeliveryTimeouts{
+			Object:   millisecondTimeout(params.ObjectDeliveryTimeout),
+			Subgroup: millisecondTimeout(params.SubgroupDeliveryTimeout),
+		},
+		fills:     make(map[*fetchSender]context.CancelFunc),
+		fillEnded: make(chan *fetchSender, maxConcurrentFills),
+		goaway:    make(chan goawayRequest, 1),
+	}
+	if params.HasLocationFilter {
+		sub.filter = params.LocationFilter
+	}
+	if params.HasSubscriberPriority {
+		sub.priority = params.SubscriberPriority
+	}
+	if params.GroupOrder != 0 {
+		sub.groupOrder = params.GroupOrder
+	}
+	return sub
 }
 
 // requestMessage is one message read from the request stream.
@@ -162,97 +278,39 @@ type requestMessage struct {
 	err  error
 }
 
-// run delivers the subscription until it ends:
+// run delivers the subscription from start, with the SUBSCRIBE's fill (nil:
+// none), until it ends:
 //   - the Sender ends (End of Track, too far behind, a malformed track):
 //     PUBLISH_DONE with the matching status and the Stream Count, then FIN;
 //   - the filter's end passes: nothing more is sent, but the subscription
-//     stays established until it is cancelled (T§3.3.1);
+//     stays established (T§3.3.1); an update can move the filter;
 //   - the subscriber cancels (STOP_SENDING, or a reset of its side): the
-//     data streams are reset with CANCELLED and so is our side; no
+//     data and fill streams are reset with CANCELLED and so is our side; no
 //     PUBLISH_DONE (T§6.4.2.3);
-//   - a REQUEST_UPDATE: not supported yet, so REQUEST_ERROR and then
-//     PUBLISH_DONE UPDATE_FAILED (T§9.5.1);
+//   - a REQUEST_UPDATE that fails: REQUEST_ERROR, then PUBLISH_DONE
+//     UPDATE_FAILED (T§9.5.1);
 //   - the session closes.
 //
-// A fill stream, if one was asked for, runs alongside the Sender (T§3.4):
-// PUBLISH_DONE waits for it, it counts in Stream Count, and cancelling the
-// subscription resets it. The subscriber stopping it doesn't affect the
-// subscription.
-//
-// A PAUSED subscription starts no Sender and no fill: it sends nothing until
-// it ends.
-func (sub *subscription) run(ctx context.Context) error {
+// REQUEST_UPDATEs are applied one at a time, in order, each answered with
+// REQUEST_OK (see applyUpdate). A move (requestGoaway) sends GOAWAY on the
+// request stream and carries on delivering; if the subscription is still
+// open when its timeout passes, its data, fill and request streams are reset
+// with GOING_AWAY (T§9.2), without PUBLISH_DONE. Fill streams run alongside the Sender
+// (T§3.4): PUBLISH_DONE waits for them, they count in Stream Count, and
+// cancelling the subscription resets them. A PAUSED subscription starts no
+// Sender and no fill.
+func (sub *subscription) run(ctx context.Context, start wire.Location, fill *fillPlan) error {
 	stream := sub.request.Stream
-	senderCtx, cancelSender := context.WithCancel(ctx)
-	defer cancelSender()
-
-	var sender *Sender
-	var senderDone chan error // nil when no Sender is running
-	if !sub.params.Paused {
-		priority := uint8(defaultSubscriberPriority)
-		if sub.params.HasSubscriberPriority {
-			priority = sub.params.SubscriberPriority
-		}
-		sender = NewSender(sub.peer.transport, sub.peer.scheduler, sub.cached.Cursor(sub.start), SenderConfig{
-			TrackAlias:         sub.alias,
-			SubscriberPriority: priority,
-			Timeouts: track.DeliveryTimeouts{
-				Object:   millisecondTimeout(sub.params.ObjectDeliveryTimeout),
-				Subgroup: millisecondTimeout(sub.params.SubgroupDeliveryTimeout),
-			},
-			End: sub.end,
-		})
-		senderDone = make(chan error, 1)
-		go func() { senderDone <- sender.Run(senderCtx) }()
-	}
-	var fill *fetchSender
-	var fillDone chan error // nil when no fill is running
-	if !sub.params.Paused && sub.fill != nil {
-		fill = &fetchSender{
-			transport: sub.peer.transport,
-			scheduler: sub.peer.scheduler,
-			cached:    sub.cached,
-			requestID: sub.request.ID,
-			from:      sub.fill.from,
-			to:        sub.fill.to,
-			order:     sub.fill.order,
-			priority:  sub.fill.priority,
-			fill:      true,
-		}
-		fillDone = make(chan error, 1)
-		go func() { fillDone <- fill.Run(senderCtx) }()
-	}
-	waitFill := func() {
-		if fillDone != nil {
-			<-fillDone
-			fillDone = nil
-		}
-	}
-	// streamCount is every data stream opened: the Sender's and the fill's.
-	// Read it once both have returned.
-	streamCount := func() uint64 {
-		var count uint64
-		if sender != nil {
-			count = sender.StreamCount()
-		}
-		if fill != nil && fill.opened {
-			count++
-		}
-		return count
-	}
-	// stopSender ends delivery and waits for the Sender and the fill, which
-	// reset their open streams with CANCELLED; with cancelTimers, the
-	// Sender's pending subgroup delivery timeouts are dropped too (the
-	// subscriber has gone).
-	stopSender := func(cancelTimers bool) {
-		cancelSender()
-		if senderDone != nil {
-			<-senderDone
-			senderDone = nil
-		}
-		waitFill()
-		if cancelTimers && sender != nil {
-			sender.Stop()
+	// The subscription's own context: a GOAWAY's timeout cancels it with
+	// ErrGoingAway, so its streams are reset with GOING_AWAY.
+	subCtx, cancelSub := context.WithCancelCause(ctx)
+	defer cancelSub(nil)
+	sub.ctx = subCtx
+	var goawayTimeout <-chan time.Time
+	if !sub.paused {
+		sub.startSender(start)
+		if fill != nil {
+			sub.startFill(sub.request.ID, fill)
 		}
 	}
 
@@ -275,24 +333,43 @@ func (sub *subscription) run(ctx context.Context) error {
 
 	for {
 		select {
-		case <-fillDone:
-			fillDone = nil // the fill is done; the subscription carries on
+		case fill := <-sub.fillEnded:
+			sub.fillFinished(fill) // the subscription carries on
 
-		case err := <-senderDone:
-			senderDone = nil
+		case err := <-sub.senderDone:
+			sender := sub.retireSender()
 			switch {
 			case errors.Is(err, ErrFilterEnded):
-				continue // established until cancelled
+				sub.resumeAt = sender.Position() // established; an update may move the filter
+				continue
 			case ctx.Err() != nil:
-				sender.Stop()
-				waitFill()
+				sub.stopAll(true)
 				return nil // the session is closing
 			}
-			waitFill() // PUBLISH_DONE comes after every stream is closed (T§9.9)
-			return sub.finish(publishDoneStatus(err), streamCount())
+			sub.waitFills() // PUBLISH_DONE comes after every stream is closed (T§9.9)
+			return sub.finish(publishDoneStatus(err))
+
+		case request := <-sub.goaway:
+			goaway := &wire.Goaway{NewSessionURI: request.uri, Timeout: uint64(request.timeout.Milliseconds())}
+			if err := stream.Send(goaway); err != nil {
+				sub.stopAll(true)
+				return nil // the subscriber has gone
+			}
+			if request.timeout > 0 {
+				timer := time.NewTimer(request.timeout)
+				defer timer.Stop()
+				goawayTimeout = timer.C
+			}
+
+		case <-goawayTimeout: // the subscriber didn't move in time (T§9.2)
+			cancelSub(ErrGoingAway)
+			sub.stopAll(true)
+			stream.Reset(wire.StreamErrGoingAway)
+			stream.Stop(wire.StreamErrGoingAway)
+			return nil
 
 		case <-stream.Cancelled(): // the subscriber's STOP_SENDING
-			stopSender(true)
+			sub.stopAll(true)
 			stream.Reset(wire.StreamErrCancelled)
 			return nil
 
@@ -302,12 +379,11 @@ func (sub *subscription) run(ctx context.Context) error {
 				messages = nil // the subscriber's FIN isn't a cancellation (T§6.4.2.2)
 				continue
 			case message.err != nil:
+				sub.stopAll(true)
 				if _, ok := errors.AsType[*wire.ProtocolError](message.err); ok {
-					stopSender(true)
 					return message.err // a malformed message: the session closes
 				}
 				// The subscriber reset its side, or the session is closing.
-				stopSender(true)
 				if ctx.Err() == nil {
 					stream.Reset(wire.StreamErrCancelled)
 				}
@@ -320,38 +396,244 @@ func (sub *subscription) run(ctx context.Context) error {
 					err = update.Validate(wire.MsgSubscribe)
 				}
 				if err != nil {
-					stopSender(true)
+					sub.stopAll(true)
 					return err
 				}
-				// Step 4 applies updates. Until then an update fails, which
-				// ends the subscription (T§9.5.1).
-				if err := stream.Send(&wire.RequestError{Code: wire.ReqErrNotSupported, Reason: "REQUEST_UPDATE not supported yet"}); err != nil {
-					stopSender(true)
-					return nil
+				var reply wire.Message
+				failure := sub.applyUpdate(update)
+				if failure != nil {
+					reply = failure
+				} else {
+					largest, hasLargest := sub.cached.Largest()
+					reply = &wire.RequestOK{LargestObject: largest, HasLargestObject: hasLargest}
 				}
-				stopSender(false)
-				return sub.finish(wire.DoneUpdateFailed, streamCount())
-			case wire.MsgGoaway:
-				stopSender(true)
-				return &wire.ProtocolError{Code: wire.ErrCodeProtocolViolation, Reason: "GOAWAY on a subscription we serve"}
+				if err := stream.Send(reply); err != nil {
+					sub.stopAll(true)
+					return nil // the subscriber has gone
+				}
+				if failure != nil { // T§9.5.1
+					sub.stopAll(false)
+					return sub.finish(wire.DoneUpdateFailed)
+				}
 			default:
-				stopSender(true)
+				sub.stopAll(true)
 				return &wire.ProtocolError{Code: wire.ErrCodeUnexpectedMessage, Reason: "unexpected message on a subscription's request stream"}
 			}
 
 		case <-ctx.Done():
-			stopSender(true)
+			sub.stopAll(true)
 			return nil
 		}
 	}
 }
 
-// finish ends the subscription with PUBLISH_DONE and FIN (T§9.9). The
-// Sender has returned, so every data stream is already closed. Pending
-// subgroup delivery timeouts keep running.
-func (sub *subscription) finish(status wire.PublishDoneCode, streamCount uint64) error {
+// requestGoaway asks the subscription to move: run sends GOAWAY with uri
+// and timeout (0: no deadline). Only the first request counts.
+func (sub *subscription) requestGoaway(uri string, timeout time.Duration) {
+	sub.goawayOnce.Do(func() { sub.goaway <- goawayRequest{uri: uri, timeout: timeout} })
+}
+
+// applyUpdate applies one REQUEST_UPDATE (T§9.5). Everything is checked
+// first, so a refused update changes nothing; the subscription then ends
+// (T§9.5.1). Refusals:
+//   - range filters (here or in its FILL_PARAMETERS): INVALID_FILTER;
+//   - an Absolute Range ending before its start: INVALID_FILTER
+//     (INVALID_RANGE is only defined for SUBSCRIBE and FETCH, T§12.3);
+//   - a fill when maxConcurrentFills are open: EXCESSIVE_LOAD (T§9.19.15).
+//
+// Then, in this order:
+//   - SUBSCRIBER_PRIORITY and the delivery timeouts go to the Sender for
+//     the objects it hasn't scheduled yet (T§5.1.1, T§5.2);
+//   - pausing stops the Sender, which resets its open streams with
+//     CANCELLED (T§11.3.2 requires a reset); fills already running carry
+//     on. Resuming starts a Sender at the filter's start, but not before
+//     Next Object: what was published while paused isn't owed (T§3.1.1);
+//   - a new LOCATION_FILTER replaces the old one, resolved now (T§9.19.9).
+//     A running Sender is restarted: its open streams are reset with
+//     CANCELLED (required when the start moves later or the end earlier,
+//     T§11.3.2; always allowed), and the new one continues from where the
+//     old one got to, or the filter's start if later, so nothing is lost;
+//   - FILL_PARAMETERS opens a fill stream with the update's Request ID
+//     (T§3.4), over the updated filter by default, unless paused.
+//
+// NEW_GROUP_REQUEST is ignored (no dynamic groups, T§9.19.19), as is
+// AUTHORIZATION_TOKEN (Phase 12).
+func (sub *subscription) applyUpdate(update *wire.RequestUpdate) *wire.RequestError {
+	params := update.Params
+	if hasRangeFilter(params.RangeFilters) || (params.Fill != nil && hasRangeFilter(params.Fill.RangeFilters)) {
+		return &wire.RequestError{Code: wire.ReqErrInvalidFilter, Reason: "range filters are not supported (MAX_FILTER_RANGES is 0)"}
+	}
+	largest, hasLargest := sub.cached.Largest()
+	filter, end := sub.filter, sub.end
+	if params.HasLocationFilter {
+		newEnd, err := filterEnd(params.LocationFilter)
+		if err != nil {
+			return &wire.RequestError{Code: wire.ReqErrInvalidFilter, Reason: err.Error()}
+		}
+		filter, end = params.LocationFilter, newEnd
+	}
+	paused := sub.paused
+	if params.HasPaused {
+		paused = params.Paused
+	}
+	wantsFill := params.Fill != nil && !paused // no fill while paused (T§3.4.1)
+	if wantsFill && len(sub.fills) >= maxConcurrentFills {
+		return &wire.RequestError{Code: wire.ReqErrExcessiveLoad, Reason: fmt.Sprintf("%d fill streams already open", len(sub.fills))}
+	}
+
+	if params.HasSubscriberPriority {
+		sub.priority = params.SubscriberPriority
+		if sub.sender != nil {
+			sub.sender.SetSubscriberPriority(sub.priority)
+		}
+	}
+	if params.HasObjectDeliveryTimeout || params.HasSubgroupDeliveryTimeout {
+		if params.HasObjectDeliveryTimeout {
+			sub.timeouts.Object = millisecondTimeout(params.ObjectDeliveryTimeout)
+		}
+		if params.HasSubgroupDeliveryTimeout {
+			sub.timeouts.Subgroup = millisecondTimeout(params.SubgroupDeliveryTimeout)
+		}
+		if sub.sender != nil {
+			sub.sender.SetDeliveryTimeouts(sub.timeouts)
+		}
+	}
+
+	resuming := sub.paused && !paused
+	if sub.sender != nil && (paused || params.HasLocationFilter) {
+		sub.resumeAt = sub.stopSender()
+	}
+	sub.filter, sub.end, sub.paused = filter, end, paused
+	if !paused && sub.sender == nil && (resuming || params.HasLocationFilter) {
+		from := sub.resumeAt
+		if resuming {
+			from = nextObject(largest, hasLargest)
+		}
+		sub.startSender(laterLocation(filterStart(filter, largest, hasLargest), from))
+	}
+
+	if wantsFill {
+		if plan := planFill(params.Fill, filter, sub.priority, sub.groupOrder, largest, hasLargest); plan != nil {
+			sub.startFill(update.RequestID, plan)
+		}
+	}
+	return nil
+}
+
+// hasRangeFilter reports whether filters has one that filters anything: an
+// empty one removes a filter (T§3.3.2).
+func hasRangeFilter(filters []wire.RangeFilter) bool {
+	for _, filter := range filters {
+		if len(filter.Value) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// startSender starts a Sender at start with the current parameters.
+func (sub *subscription) startSender(start wire.Location) {
+	ctx, cancel := context.WithCancel(sub.ctx)
+	sender := NewSender(sub.peer.transport, sub.peer.scheduler, sub.cached.Cursor(start), SenderConfig{
+		TrackAlias:         sub.alias,
+		SubscriberPriority: sub.priority,
+		Timeouts:           sub.timeouts,
+		End:                sub.end,
+	})
+	done := make(chan error, 1)
+	go func() { done <- sender.Run(ctx) }()
+	sub.sender, sub.cancelSender, sub.senderDone = sender, cancel, done
+}
+
+// stopSender stops the running Sender, which resets its open streams with
+// CANCELLED, and returns where it got to.
+func (sub *subscription) stopSender() wire.Location {
+	sub.cancelSender()
+	<-sub.senderDone
+	return sub.retireSender().Position()
+}
+
+// retireSender forgets the Sender once its Run has returned.
+func (sub *subscription) retireSender() *Sender {
+	sender := sub.sender
+	sub.cancelSender()
+	sub.retired = append(sub.retired, sender)
+	sub.sender, sub.cancelSender, sub.senderDone = nil, nil, nil
+	return sender
+}
+
+// startFill opens a fill stream for requestID (the SUBSCRIBE's, or a
+// REQUEST_UPDATE's, T§3.4).
+func (sub *subscription) startFill(requestID uint64, plan *fillPlan) {
+	ctx, cancel := context.WithCancel(sub.ctx)
+	fill := &fetchSender{
+		transport: sub.peer.transport,
+		scheduler: sub.peer.scheduler,
+		cached:    sub.cached,
+		requestID: requestID,
+		from:      plan.from,
+		to:        plan.to,
+		order:     plan.order,
+		priority:  plan.priority,
+		fill:      true,
+	}
+	sub.fills[fill] = cancel
+	go func() {
+		_ = fill.Run(ctx) // a fill's failure is a reset of its stream; the subscription carries on
+		sub.fillEnded <- fill
+	}()
+}
+
+// fillFinished forgets a fill whose Run has returned.
+func (sub *subscription) fillFinished(fill *fetchSender) {
+	sub.fills[fill]()
+	delete(sub.fills, fill)
+	if fill.opened {
+		sub.fillsOpened++
+	}
+}
+
+// waitFills waits for every running fill to finish.
+func (sub *subscription) waitFills() {
+	for len(sub.fills) > 0 {
+		sub.fillFinished(<-sub.fillEnded)
+	}
+}
+
+// stopAll stops the Sender and every fill, which reset their open streams
+// with CANCELLED. With cancelTimers, pending subgroup delivery timeouts are
+// dropped too: the subscriber has gone.
+func (sub *subscription) stopAll(cancelTimers bool) {
+	if sub.sender != nil {
+		sub.stopSender()
+	}
+	for _, cancel := range sub.fills {
+		cancel()
+	}
+	sub.waitFills()
+	if cancelTimers {
+		for _, sender := range sub.retired {
+			sender.Stop()
+		}
+	}
+}
+
+// streamCount is every data stream the subscription opened: its Senders'
+// and its fills'. Call it once they have all stopped.
+func (sub *subscription) streamCount() uint64 {
+	count := sub.fillsOpened
+	for _, sender := range sub.retired {
+		count += sender.StreamCount()
+	}
+	return count
+}
+
+// finish ends the subscription with PUBLISH_DONE and FIN (T§9.9). Every
+// Sender and fill has stopped, so every data stream is already closed.
+// Pending subgroup delivery timeouts keep running.
+func (sub *subscription) finish(status wire.PublishDoneCode) error {
 	stream := sub.request.Stream
-	if err := stream.Send(&wire.PublishDone{Status: status, StreamCount: streamCount, Reason: status.String()}); err != nil {
+	if err := stream.Send(&wire.PublishDone{Status: status, StreamCount: sub.streamCount(), Reason: status.String()}); err != nil {
 		return nil // the subscriber has gone
 	}
 	_ = stream.Close()

@@ -3,10 +3,13 @@ package relay
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Boughtmanatee5/moqt-relay/internal/session"
+	"github.com/Boughtmanatee5/moqt-relay/internal/track"
 	"github.com/Boughtmanatee5/moqt-relay/internal/wire"
 )
 
@@ -89,4 +92,145 @@ func TestResolveFill(t *testing.T) {
 	}
 	_, _, ok := resolveFill(wire.LocationFilter{Type: wire.FilterNone}, wire.Location{}, false)
 	assert.False(t, ok, "an empty track")
+}
+
+// --- applyUpdate, white-box over a fake transport ---
+
+// testSubscription returns a running subscription to cached, delivering
+// from start over a fake transport, without a request stream (applyUpdate
+// doesn't use it).
+func testSubscription(t *testing.T, cached *track.Track, scheduler *Scheduler, params wire.SubscriptionParams) (*subscription, *fakeTransport) {
+	t.Helper()
+	transport := newFakeTransport(t)
+	peer := NewPeer(track.NewCache(), transport, PeerConfig{})
+	if scheduler != nil {
+		peer.scheduler = scheduler
+	}
+	end, err := filterEnd(params.LocationFilter)
+	require.NoError(t, err)
+	sub := newSubscription(peer, &session.Request{ID: 0}, cached, 0, params, end)
+	sub.ctx = t.Context()
+	largest, hasLargest := cached.Largest()
+	if !sub.paused {
+		start, _, err := resolveFilter(sub.filter, largest, hasLargest)
+		require.NoError(t, err)
+		sub.startSender(start)
+	}
+	t.Cleanup(func() { sub.stopAll(true) })
+	return sub, transport
+}
+
+func applied(t *testing.T, sub *subscription, params wire.SubscriptionParams) {
+	t.Helper()
+	require.Nil(t, sub.applyUpdate(&wire.RequestUpdate{RequestID: 2, Params: params}))
+}
+
+func TestApplyUpdatePriorityAndTimeouts(t *testing.T) {
+	sub, _ := testSubscription(t, newTrack(t, track.Config{}), nil, wire.SubscriptionParams{})
+	applied(t, sub, wire.SubscriptionParams{SubscriberPriority: 7, HasSubscriberPriority: true,
+		ObjectDeliveryTimeout: 500, HasObjectDeliveryTimeout: true})
+	assert.Equal(t, uint32(7), sub.sender.subscriberPriority.Load())
+	assert.Equal(t, track.DeliveryTimeouts{Object: 500 * time.Millisecond}, sub.sender.currentTimeouts())
+
+	applied(t, sub, wire.SubscriptionParams{SubgroupDeliveryTimeout: 900, HasSubgroupDeliveryTimeout: true})
+	assert.Equal(t, track.DeliveryTimeouts{Object: 500 * time.Millisecond, Subgroup: 900 * time.Millisecond}, sub.sender.currentTimeouts(),
+		"sticky: the object timeout stays")
+
+	// A later Sender (here after a filter change) starts with them.
+	applied(t, sub, wire.SubscriptionParams{LocationFilter: wire.LocationFilter{Type: wire.FilterNextObject}, HasLocationFilter: true})
+	assert.Equal(t, uint32(7), sub.sender.subscriberPriority.Load())
+	assert.Equal(t, 900*time.Millisecond, sub.sender.currentTimeouts().Subgroup)
+}
+
+func TestApplyUpdatePauseResume(t *testing.T) {
+	cached := newTrack(t, track.Config{})
+	sub, transport := testSubscription(t, cached, nil, wire.SubscriptionParams{})
+	appendObjects(t, cached, object(0, 0, 0))
+	stream := waitStreams(t, transport, 1)[0]
+	waitWritten(t, stream, 1)
+
+	applied(t, sub, wire.SubscriptionParams{Paused: true, HasPaused: true})
+	assert.Nil(t, sub.sender, "paused: no Sender")
+	_, _, resets := stream.state()
+	assert.Equal(t, []uint32{uint32(wire.StreamErrCancelled)}, resets)
+
+	appendObjects(t, cached, object(0, 1, 0), object(0, 2, 0))
+	applied(t, sub, wire.SubscriptionParams{Paused: false, HasPaused: true})
+	require.NotNil(t, sub.sender)
+	assert.Equal(t, loc(0, 3), sub.sender.cursor.Position(), "resumes at Next Object")
+}
+
+// A filter change restarts the Sender where the old one got to, unless the
+// new filter starts later; a past start doesn't go back.
+func TestApplyUpdateFilterRestart(t *testing.T) {
+	cached := newTrack(t, track.Config{})
+	scheduler := NewScheduler(SchedulerConfig{YieldAfter: time.Hour})
+	sub, _ := testSubscription(t, cached, scheduler, wire.SubscriptionParams{})
+	appendObjects(t, cached, object(0, 0, 0))
+	waitWritten(t, waitStreams(t, sub.peer.transport.(*fakeTransport), 1)[0], 1)
+
+	// The Sender lags: (0,1) and (0,2) are published but it is held up.
+	release := holdSlot(t, scheduler, &writeLog{})
+	appendObjects(t, cached, object(0, 1, 0), object(0, 2, 0))
+	waitQueued(t, scheduler, 1) // it's waiting to write (0,1)
+	applied(t, sub, wire.SubscriptionParams{LocationFilter: wire.LocationFilter{Type: wire.FilterRelativeStart, StartGroup: 1}, HasLocationFilter: true})
+	assert.Equal(t, loc(0, 1), sub.resumeAt, "the old Sender was interrupted writing (0,1): it is still owed")
+	release()
+	stream := waitStreams(t, sub.peer.transport.(*fakeTransport), 2)[1]
+	waitWritten(t, stream, 2)
+	written, _, _ := stream.state()
+	_, objects := decodeStream(t, written)
+	assert.Equal(t, []uint64{1, 2}, objectIDs(objects), "the new Sender sends what the old one hadn't: nothing is lost")
+
+	applied(t, sub, wire.SubscriptionParams{LocationFilter: wire.LocationFilter{Type: wire.FilterAbsoluteStartGroupEnd, StartGroup: 5, EndGroupDelta: 1}, HasLocationFilter: true})
+	assert.Equal(t, loc(5, 0), sub.sender.cursor.Position(), "a later start skips ahead")
+	assert.Equal(t, &wire.Location{Group: 6, Object: math.MaxUint64}, sub.sender.end)
+}
+
+func TestApplyUpdateFills(t *testing.T) {
+	cached := newTrack(t, track.Config{})
+	appendObjects(t, cached, object(0, 0, 0))
+	scheduler := NewScheduler(SchedulerConfig{YieldAfter: time.Hour})
+	sub, _ := testSubscription(t, cached, scheduler, wire.SubscriptionParams{})
+	release := holdSlot(t, scheduler, &writeLog{}) // fills can't finish
+
+	fill := &wire.SubscriptionParams{}
+	for range maxConcurrentFills {
+		applied(t, sub, wire.SubscriptionParams{Fill: fill})
+	}
+	assert.Len(t, sub.fills, maxConcurrentFills)
+	failure := sub.applyUpdate(&wire.RequestUpdate{RequestID: 2, Params: wire.SubscriptionParams{Fill: fill}})
+	require.NotNil(t, failure)
+	assert.Equal(t, wire.ReqErrExcessiveLoad, failure.Code)
+
+	release()
+	sub.waitFills()
+	assert.Equal(t, uint64(maxConcurrentFills), sub.fillsOpened)
+	applied(t, sub, wire.SubscriptionParams{Paused: true, HasPaused: true, Fill: fill})
+	assert.Empty(t, sub.fills, "no fill while paused (T§3.4.1)")
+}
+
+// A refused update changes nothing.
+func TestApplyUpdateRefusals(t *testing.T) {
+	sub, _ := testSubscription(t, newTrack(t, track.Config{}), nil, wire.SubscriptionParams{})
+	tests := []struct {
+		name   string
+		params wire.SubscriptionParams
+		code   wire.RequestErrorCode
+	}{
+		{"range filter", wire.SubscriptionParams{RangeFilters: []wire.RangeFilter{{Type: wire.ParamSubgroupFilter, Value: []byte{0x00}}}}, wire.ReqErrInvalidFilter},
+		{"range filter in the fill", wire.SubscriptionParams{Fill: &wire.SubscriptionParams{RangeFilters: []wire.RangeFilter{{Type: wire.ParamObjectIDFilter, Value: []byte{0x00}}}}}, wire.ReqErrInvalidFilter},
+		{"backwards range", wire.SubscriptionParams{LocationFilter: wire.LocationFilter{Type: wire.FilterAbsoluteRange, StartGroup: 5, StartObject: 9, EndObject: 3}, HasLocationFilter: true}, wire.ReqErrInvalidFilter},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			params := tc.params
+			params.SubscriberPriority, params.HasSubscriberPriority = 1, true
+			failure := sub.applyUpdate(&wire.RequestUpdate{RequestID: 2, Params: params})
+			require.NotNil(t, failure)
+			assert.Equal(t, tc.code, failure.Code)
+			assert.Equal(t, uint8(defaultSubscriberPriority), sub.priority, "nothing applied")
+		})
+	}
+	applied(t, sub, wire.SubscriptionParams{RangeFilters: []wire.RangeFilter{{Type: wire.ParamSubgroupFilter}}})
 }

@@ -22,6 +22,10 @@ type Cursor struct {
 	next  wire.Location // the next object returned is the first at or after this
 }
 
+// Position returns where the cursor is: its next object is the first at or
+// after this Location. Not safe to call concurrently with Next.
+func (c *Cursor) Position() wire.Location { return c.next }
+
 // Next returns the next object, waiting until one is appended or ctx is
 // done. Once the track has ended and every object has been read, it returns
 // ErrTrackEnded. If objects the cursor hasn't read yet were evicted, it

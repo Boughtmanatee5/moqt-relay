@@ -3,6 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Boughtmanatee5/moqt-relay/internal/media"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport/moqtest"
 	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
@@ -39,18 +45,20 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// serveRelay runs a relay-side session with a Peer serving cache over srvT.
-func serveRelay(t *testing.T, srvT moqtransport.Session, cache *track.Cache, webTransport bool) {
+// serveRelay runs a relay-side session with a Peer serving cache over srvT,
+// and returns them.
+func serveRelay(t *testing.T, srvT moqtransport.Session, cache *track.Cache, webTransport bool) (*session.Session, *relay.Peer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	srv := session.New(ctx, srvT, session.Config{Role: session.RoleServer, WebTransport: webTransport},
-		relay.NewPeer(cache, srvT, relay.PeerConfig{}))
+	peer := relay.NewPeer(cache, srvT, relay.PeerConfig{})
+	srv := session.New(ctx, srvT, session.Config{Role: session.RoleServer, WebTransport: webTransport}, peer)
 	done := make(chan error, 1)
 	go func() { done <- srv.Run() }()
 	t.Cleanup(func() {
 		cancel()
 		<-done
 	})
+	return srv, peer
 }
 
 // subscribeInBackground runs subscribe and returns its output and result.
@@ -240,6 +248,210 @@ func TestSubscribeWithFill(t *testing.T) {
 	assert.Contains(t, summary, "streams: 2 seen, 2 in PUBLISH_DONE")
 }
 
+// -groups prints a line per group, for the fill and the subscription:
+// the fill's part of group 5 (binary payloads, so no previews), the rest of
+// it live with End of Group, then group 6 cut short by End of Track.
+func TestSubscribeGroups(t *testing.T) {
+	srvT, cliT := moqtest.QUICPair(t)
+	cache := track.NewCache()
+	source, err := track.New(synthetic.CounterTrack, nil, track.Config{})
+	require.NoError(t, err)
+	require.NoError(t, cache.Add(source))
+	appendObject := func(group, object uint64, status track.Status) {
+		t.Helper()
+		obj := &track.Object{Location: wire.Location{Group: group, Object: object}, Priority: 1, Status: status,
+			FirstInSubgroup: object == 0}
+		if status == track.StatusNormal {
+			obj.Payload = []byte{0x00, 0x01, 0xff}
+		}
+		require.NoError(t, source.Append(obj))
+	}
+	for objectID := range uint64(3) { // already published: the fill's
+		appendObject(5, objectID, track.StatusNormal)
+	}
+	serveRelay(t, srvT, cache, false)
+
+	out, done := subscribeInBackground(t, cliT, config{track: synthetic.CounterTrack, priority: 128, groups: true,
+		filter: &wire.LocationFilter{Type: wire.FilterNextObject}, fill: true, fillGroups: 1})
+	waitOutput(t, out, "fill complete")
+	appendObject(5, 3, track.StatusNormal)
+	appendObject(5, 4, track.StatusNormal)
+	appendObject(5, 5, track.StatusEndOfGroup)
+	// Group 6's stream mustn't overtake group 5's: the received track
+	// accepts objects in order.
+	waitOutput(t, out, "End of Group")
+	appendObject(6, 0, track.StatusNormal)
+	appendObject(6, 1, track.StatusNormal)
+	appendObject(6, 2, track.StatusEndOfTrack)
+	require.NoError(t, waitResult(t, done))
+
+	lines := stampedLines(out.String())
+	assert.Empty(t, linesWith(lines, "payload="), "binary payloads aren't previewed")
+	assert.Empty(t, linesWith(lines, " subgroup="), "no per-object lines")
+	fill := linesWith(lines, "fill group ")
+	require.Len(t, fill, 1, out.String())
+	assert.Regexp(t, `^fill group 5: 3 objects 0\.\.2, 9 bytes over \S+$`, fill[0])
+	var live []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "group ") {
+			live = append(live, line)
+		}
+	}
+	require.Len(t, live, 2, out.String())
+	assert.Regexp(t, `^group 5: 2 objects 3\.\.4, 6 bytes over \S+, End of Group$`, live[0])
+	assert.Regexp(t, `^group 6: 2 objects 0\.\.1 \(first\), 6 bytes over \S+$`, live[1])
+	assert.Len(t, linesWith(lines, "{6,2} EndOfTrack"), 1, out.String())
+	assert.Contains(t, lines[len(lines)-1], "summary: 4 objects (12 bytes) in 2 groups")
+}
+
+// groupLine is a parsed -groups line.
+type groupLine struct {
+	fill            bool
+	group           uint64
+	objects         int
+	firstID, lastID uint64
+	firstMarked     bool
+	endOfGroup      bool
+}
+
+var groupLinePattern = regexp.MustCompile(`^(fill )?group (\d+): (\d+) objects? (\d+)(?:\.\.(\d+))?( \(first\))?, .+ over [^,]+(, End of Group)?$`)
+
+// groupLines parses the output's -groups lines.
+func groupLines(t *testing.T, output string) []groupLine {
+	t.Helper()
+	var parsed []groupLine
+	for _, line := range stampedLines(output) {
+		match := groupLinePattern.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		number := func(s string) uint64 {
+			value, err := strconv.ParseUint(s, 10, 64)
+			require.NoError(t, err, line)
+			return value
+		}
+		entry := groupLine{fill: match[1] != "", group: number(match[2]), objects: int(number(match[3])),
+			firstID: number(match[4]), firstMarked: match[6] != "", endOfGroup: match[7] != ""}
+		entry.lastID = entry.firstID
+		if match[5] != "" {
+			entry.lastID = number(match[5])
+		}
+		parsed = append(parsed, entry)
+	}
+	return parsed
+}
+
+// The relay's -media tracks, with the real prepared file on the real clock
+// (skipped if media/ is missing, or with -short: it waits for two group
+// boundaries, up to about 4 s). A subscriber with -fill 1 gets the current
+// GOP from its keyframe on the fill and the rest live, then whole GOPs
+// starting with a marked object 0 and ending with End of Group; audio
+// shares the Group IDs.
+func TestSubscribeMediaTracks(t *testing.T) {
+	dir := filepath.Join("..", "..", "media")
+	if _, err := os.Stat(filepath.Join(dir, media.ManifestFile)); err != nil {
+		t.Skip("no prepared media")
+	}
+	if testing.Short() {
+		t.Skip("waits for real GOPs")
+	}
+	loaded, err := media.Load(dir)
+	require.NoError(t, err)
+	cache := track.NewCache()
+	publisher, err := media.NewPublisher(loaded, cache, media.PublisherConfig{})
+	require.NoError(t, err)
+	go func() { _ = publisher.Run(t.Context()) }()
+	require.Eventually(t, func() bool { // the current GOP is cached at once
+		_, hasAudio := publisher.Audio().Largest()
+		_, hasVideo := publisher.Video().Largest()
+		return hasAudio && hasVideo
+	}, 5*time.Second, time.Millisecond)
+
+	type subscriber struct {
+		name     string
+		commands *io.PipeWriter
+		out      *syncBuffer
+		done     <-chan error
+	}
+	var subscribers []*subscriber
+	for _, trackName := range []string{"bbb/video", "bbb/audio"} {
+		srvT, cliT := moqtest.QUICPair(t)
+		serveRelay(t, srvT, cache, false)
+		name, err := parseTrack(trackName)
+		require.NoError(t, err)
+		commandsReader, commands := io.Pipe()
+		t.Cleanup(func() { _ = commands.Close() })
+		out, done := subscribeInBackground(t, cliT, config{track: name, priority: 128, groups: true, commands: commandsReader,
+			filter: &wire.LocationFilter{Type: wire.FilterNextObject}, fill: true, fillGroups: 1})
+		subscribers = append(subscribers, &subscriber{name: trackName, commands: commands, out: out, done: done})
+	}
+	liveGroups := func(sub *subscriber) []groupLine {
+		var live []groupLine
+		for _, line := range groupLines(t, sub.out.String()) {
+			if !line.fill {
+				live = append(live, line)
+			}
+		}
+		return live
+	}
+	for _, sub := range subscribers {
+		require.Eventually(t, func() bool { return len(liveGroups(sub)) >= 2 }, 10*time.Second, 10*time.Millisecond,
+			"%s: waiting for two groups in:\n%s", sub.name, sub.out.String())
+		_, err := io.WriteString(sub.commands, "quit\n")
+		require.NoError(t, err)
+		require.NoError(t, waitResult(t, sub.done))
+	}
+
+	groupsSeen := make([]map[uint64]bool, len(subscribers))
+	for index, sub := range subscribers {
+		output := sub.out.String()
+		parsed := groupLines(t, output)
+		live := liveGroups(sub)
+		current, next := live[0], live[1]
+		assert.True(t, current.endOfGroup, "%s: the current GOP ends with End of Group:\n%s", sub.name, output)
+		assert.Equal(t, current.lastID-current.firstID+1, uint64(current.objects), sub.name)
+
+		// The fill is the current GOP from its keyframe up to where the
+		// subscription started (none if it started on a boundary).
+		var fills []groupLine
+		for _, line := range parsed {
+			if line.fill {
+				fills = append(fills, line)
+			}
+		}
+		if current.firstID == 0 {
+			assert.Empty(t, fills, "%s:\n%s", sub.name, output)
+		} else {
+			require.Len(t, fills, 1, "%s:\n%s", sub.name, output)
+			assert.Equal(t, current.group, fills[0].group, sub.name)
+			assert.Equal(t, uint64(0), fills[0].firstID, sub.name)
+			assert.Equal(t, current.firstID, fills[0].lastID+1, "%s: the fill and the subscription meet", sub.name)
+		}
+
+		// The next GOP is whole.
+		assert.Equal(t, current.group+1, next.group, sub.name)
+		assert.Equal(t, uint64(0), next.firstID, sub.name)
+		assert.True(t, next.firstMarked, "%s: object 0 is marked first", sub.name)
+		assert.True(t, next.endOfGroup, sub.name)
+		assert.Equal(t, next.lastID+1, uint64(next.objects), sub.name)
+		gop := loaded.GOPs[next.group%uint64(len(loaded.GOPs))]
+		wantObjects := len(gop.Video)
+		if sub.name == "bbb/audio" {
+			wantObjects = len(gop.Audio)
+		}
+		assert.Equal(t, wantObjects, next.objects, sub.name)
+
+		assert.Empty(t, linesWith(stampedLines(output), "payload="), sub.name)
+		assert.Contains(t, output, "dropped: 0", sub.name)
+		groupsSeen[index] = map[uint64]bool{current.group: true, next.group: true}
+	}
+	shared := false
+	for group := range groupsSeen[0] {
+		shared = shared || groupsSeen[1][group]
+	}
+	assert.True(t, shared, "video and audio share Group IDs: %v, %v", groupsSeen[0], groupsSeen[1])
+}
+
 func TestSubscribeUnknownTrack(t *testing.T) {
 	srvT, cliT := moqtest.QUICPair(t)
 	serveRelay(t, srvT, track.NewCache(), false)
@@ -277,5 +489,149 @@ func TestParseFilter(t *testing.T) {
 	for _, bad := range []string{"", "latest", "absolute:12", "absolute:a,b"} {
 		_, err := parseFilter(bad)
 		assert.Error(t, err, bad)
+	}
+}
+
+func TestParseCommand(t *testing.T) {
+	tests := map[string]wire.SubscriptionParams{
+		"pause":            {Paused: true, HasPaused: true},
+		"resume":           {Paused: false, HasPaused: true},
+		"priority 7":       {SubscriberPriority: 7, HasSubscriberPriority: true},
+		"timeouts 500 900": {ObjectDeliveryTimeout: 500, HasObjectDeliveryTimeout: true, SubgroupDeliveryTimeout: 900, HasSubgroupDeliveryTimeout: true},
+		"filter next":      {LocationFilter: wire.LocationFilter{Type: wire.FilterNextObject}, HasLocationFilter: true},
+		"filter none":      {LocationFilter: wire.LocationFilter{Type: wire.FilterNone}, HasLocationFilter: true},
+		"filter range:3,1-5,4": {LocationFilter: wire.LocationFilter{Type: wire.FilterAbsoluteRange, StartGroup: 3, StartObject: 1, EndGroupDelta: 2, EndObject: 4},
+			HasLocationFilter: true},
+		"fill 2": {Fill: &wire.SubscriptionParams{LocationFilter: wire.LocationFilter{Type: wire.FilterRelativeStart, StartGroup: 2}, HasLocationFilter: true}},
+	}
+	for line, want := range tests {
+		got, quit, err := parseCommand(line)
+		require.NoError(t, err, line)
+		assert.False(t, quit)
+		assert.Equal(t, want, got, line)
+	}
+	_, quit, err := parseCommand("quit")
+	require.NoError(t, err)
+	assert.True(t, quit)
+	for _, bad := range []string{"jump", "priority", "priority 300", "timeouts 5", "filter", "filter range:5,0-3,0", "fill x"} {
+		_, _, err := parseCommand(bad)
+		assert.Error(t, err, bad)
+	}
+}
+
+// A scripted session: pause, resume, a fill, a bad command, quit.
+func TestSubscribeCommands(t *testing.T) {
+	srvT, cliT := moqtest.QUICPair(t)
+	cache := track.NewCache()
+	counter, err := synthetic.NewCounter(cache, synthetic.CounterConfig{Interval: 5 * time.Millisecond, ObjectsPerGroup: 5, StartGroup: 1})
+	require.NoError(t, err)
+	go func() { _ = counter.Run(t.Context()) }()
+	serveRelay(t, srvT, cache, false)
+
+	commands, script := io.Pipe()
+	defer script.Close()
+	out, done := subscribeInBackground(t, cliT, config{track: synthetic.CounterTrack, priority: 128, commands: commands})
+	send := func(line, want string) {
+		t.Helper()
+		_, err := io.WriteString(script, line+"\n")
+		require.NoError(t, err)
+		waitOutput(t, out, want)
+	}
+	waitOutput(t, out, " stream subgroup=")
+	send("pause", "update 2 (pause): OK, largest object {")
+	send("resume", "update 4 (resume): OK")
+	send("fill 1", "update 6 (fill 1): OK")
+	waitOutput(t, out, "fill#6 complete")
+	send("jump", `command: unknown command "jump"`)
+	send("quit", "subscription cancelled")
+	require.NoError(t, waitResult(t, done))
+
+	lines := stampedLines(out.String())
+	assert.NotEmpty(t, linesWith(lines, " fill#6 subgroup="), out.String())
+	assert.Contains(t, lines[len(lines)-1], "fill: ")
+}
+
+// --- GOAWAY ---
+
+// A request-stream GOAWAY is printed; without -follow-goaway nothing else
+// happens until the relay resets the subscription.
+func TestSubscribePrintsGoaway(t *testing.T) {
+	srvT, cliT := moqtest.QUICPair(t)
+	cache := track.NewCache()
+	counter, err := synthetic.NewCounter(cache, synthetic.CounterConfig{Interval: 5 * time.Millisecond, StartGroup: 1})
+	require.NoError(t, err)
+	go func() { _ = counter.Run(t.Context()) }()
+	_, peer := serveRelay(t, srvT, cache, false)
+
+	out, done := subscribeInBackground(t, cliT, config{track: synthetic.CounterTrack, priority: 128})
+	waitOutput(t, out, " stream subgroup=")
+	peer.MoveSubscriptions("", 100*time.Millisecond)
+	waitOutput(t, out, `GOAWAY on the subscription: new session URI "", timeout 100ms`)
+	require.NoError(t, waitResult(t, done))
+	assert.Contains(t, out.String(), "GOING_AWAY", "the relay reset the subscription at the timeout")
+}
+
+// -follow-goaway on a request-stream GOAWAY without a URI: re-subscribe on
+// the same session from Next Object, then cancel the old subscription.
+func TestSubscribeFollowsRequestGoaway(t *testing.T) {
+	srvT, cliT := moqtest.QUICPair(t)
+	cache := track.NewCache()
+	counter, err := synthetic.NewCounter(cache, synthetic.CounterConfig{Interval: 5 * time.Millisecond, StartGroup: 1})
+	require.NoError(t, err)
+	go func() { _ = counter.Run(t.Context()) }()
+	_, peer := serveRelay(t, srvT, cache, false)
+
+	out, done := subscribeInBackground(t, cliT, config{track: synthetic.CounterTrack, priority: 128, followGoaway: true, count: 40})
+	waitOutput(t, out, " stream subgroup=")
+	peer.MoveSubscriptions("", time.Hour)
+	waitOutput(t, out, "resubscribed on the same session (request 2, track alias 1)")
+	require.NoError(t, waitResult(t, done))
+
+	lines := stampedLines(out.String())
+	assert.Empty(t, linesWith(lines, "skipped"), "the move skipped nothing:\n%s", out.String())
+	assert.Len(t, linesWith(lines, " stream subgroup="), 40)
+	requireNoDuplicates(t, linesWith(lines, " stream subgroup="))
+}
+
+// -follow-goaway on a session GOAWAY with a New Session URI: dial it, subscribe
+// there, then cancel the old subscription and close the old session.
+func TestSubscribeFollowsSessionGoaway(t *testing.T) {
+	cache := track.NewCache()
+	counter, err := synthetic.NewCounter(cache, synthetic.CounterConfig{Interval: 5 * time.Millisecond, StartGroup: 1})
+	require.NoError(t, err)
+	go func() { _ = counter.Run(t.Context()) }()
+	firstSrv, firstCli := moqtest.QUICPair(t)
+	secondSrv, secondCli := moqtest.QUICPair(t)
+	oldRelay, _ := serveRelay(t, firstSrv, cache, false)
+	serveRelay(t, secondSrv, cache, false)
+
+	dial := func(_ context.Context, uri string) (moqtransport.Session, bool, func(), error) {
+		if uri != "moqt://relay-b.example:4443" {
+			return nil, false, nil, errors.New("unexpected URI " + uri)
+		}
+		return secondCli, false, func() {}, nil
+	}
+	out, done := subscribeInBackground(t, firstCli, config{track: synthetic.CounterTrack, priority: 128, followGoaway: true, count: 40, dial: dial})
+	waitOutput(t, out, " stream subgroup=")
+	oldRelay.Goaway("moqt://relay-b.example:4443", 5*time.Second)
+	waitOutput(t, out, "GOAWAY on the session")
+	waitOutput(t, out, "reconnected to moqt://relay-b.example:4443 (request 0, track alias 0)")
+	require.NoError(t, waitResult(t, done))
+
+	lines := stampedLines(out.String())
+	assert.Empty(t, linesWith(lines, "skipped"), "the move skipped nothing:\n%s", out.String())
+	requireNoDuplicates(t, linesWith(lines, " stream subgroup="))
+	summary := lines[len(lines)-1]
+	assert.NotContains(t, summary, "streams: 0 seen", "the new session's streams are counted")
+}
+
+// requireNoDuplicates fails if two object lines have the same location.
+func requireNoDuplicates(t *testing.T, objectLines []string) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, line := range objectLines {
+		location, _, _ := strings.Cut(line, " ")
+		require.False(t, seen[location], "%s printed twice", location)
+		seen[location] = true
 	}
 }

@@ -34,7 +34,7 @@ go.work.sum
 # .vscode/
 
 # Media files
-media
+/media
 
 # working docs
 docs

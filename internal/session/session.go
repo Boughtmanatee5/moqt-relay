@@ -117,6 +117,12 @@ func New(parent context.Context, t moqtransport.Session, cfg Config, handler Han
 	return s
 }
 
+// Context is cancelled when the session starts closing, for any reason; its
+// cause (context.Cause) says why, for example a *CloseError or a
+// *wire.ProtocolError. The transport may still be closing at that moment:
+// Run returns once everything has stopped.
+func (s *Session) Context() context.Context { return s.ctx }
+
 // PeerSetup returns the peer's SETUP, or nil until it has arrived.
 func (s *Session) PeerSetup() *wire.Setup {
 	select {
@@ -353,12 +359,17 @@ func (s *Session) OpenRequest(ctx context.Context) (*RequestStream, error) {
 		return nil, err
 	}
 	stream.SetPriority(priorityRequest, true)
+	return &RequestStream{session: s, stream: stream, reader: bufio.NewReader(stream), id: s.allocateRequestID(), ours: true}, nil
+}
+
+// allocateRequestID returns our next Request ID: clients use even IDs,
+// servers odd ones, each once (T§6.4.2.1).
+func (s *Session) allocateRequestID() uint64 {
 	parity := uint64(1) // a server's
 	if s.cfg.Role == RoleClient {
 		parity = 0
 	}
-	id := (s.nextOwnID.Add(1)-1)*2 + parity
-	return &RequestStream{session: s, stream: stream, reader: bufio.NewReader(stream), id: id}, nil
+	return (s.nextOwnID.Add(1)-1)*2 + parity
 }
 
 // --- GOAWAY and draining (T§6.6.1, T§9.2) ---

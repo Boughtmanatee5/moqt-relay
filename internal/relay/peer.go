@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
@@ -40,6 +42,9 @@ type Peer struct {
 	logf      func(format string, args ...any)
 	nextAlias atomic.Uint64 // Track Aliases we have assigned
 	active    atomic.Int32  // subscriptions being served
+
+	subsMu sync.Mutex
+	subs   map[*subscription]struct{} // being served, for MoveSubscriptions
 }
 
 // NewPeer returns the relay side of a session over transport, serving
@@ -62,6 +67,7 @@ func NewPeer(cache *track.Cache, transport moqtransport.Session, cfg PeerConfig)
 		scheduler: NewScheduler(cfg.Scheduler),
 		trackCfg:  cfg.Track,
 		logf:      logf,
+		subs:      make(map[*subscription]struct{}),
 	}
 }
 
@@ -133,8 +139,8 @@ func (p *Peer) serveSubscribe(ctx context.Context, req *session.Request) error {
 		p.logf("subscription to %v asked for Descending group order; serving it Ascending", subscribe.Track)
 	}
 
-	sub := &subscription{peer: p, request: req, params: params, cached: cached,
-		alias: p.assignAlias(), start: start, end: end, fill: planFill(params, filter, largest, hasLargest)}
+	sub := newSubscription(p, req, cached, p.assignAlias(), params, end)
+	fill := planFill(params.Fill, sub.filter, sub.priority, sub.groupOrder, largest, hasLargest)
 	reply := &wire.SubscribeOK{TrackAlias: sub.alias, LargestObject: largest, HasLargestObject: hasLargest}
 	if !params.HasIncludeProperties || params.IncludeProperties {
 		reply.TrackProperties = cached.Properties()
@@ -143,41 +149,16 @@ func (p *Peer) serveSubscribe(ctx context.Context, req *session.Request) error {
 		return &session.StreamError{Code: wire.StreamErrInternalError, Reason: err.Error()}
 	}
 	p.active.Add(1)
-	defer p.active.Add(-1)
-	return sub.run(ctx)
-}
-
-// planFill returns the fill stream a SUBSCRIBE asks for, or nil: none asked
-// for, or an empty range. Its parameters default to the subscription's
-// (T§9.19.15): the location filter, SUBSCRIBER_PRIORITY (default 128) and
-// GROUP_ORDER (default Ascending).
-func planFill(params wire.SubscriptionParams, subscriptionFilter wire.LocationFilter, largest wire.Location, hasLargest bool) *fillPlan {
-	if params.Fill == nil {
-		return nil
-	}
-	fillParams := params.Fill
-	filter := subscriptionFilter
-	if fillParams.HasLocationFilter {
-		filter = fillParams.LocationFilter
-	}
-	from, to, ok := resolveFill(filter, largest, hasLargest)
-	if !ok {
-		return nil
-	}
-	plan := &fillPlan{from: from, to: to, order: wire.GroupOrderAscending, priority: defaultSubscriberPriority}
-	switch {
-	case fillParams.GroupOrder != 0:
-		plan.order = fillParams.GroupOrder
-	case params.GroupOrder != 0:
-		plan.order = params.GroupOrder
-	}
-	switch {
-	case fillParams.HasSubscriberPriority:
-		plan.priority = fillParams.SubscriberPriority
-	case params.HasSubscriberPriority:
-		plan.priority = params.SubscriberPriority
-	}
-	return plan
+	p.subsMu.Lock()
+	p.subs[sub] = struct{}{}
+	p.subsMu.Unlock()
+	defer func() {
+		p.subsMu.Lock()
+		delete(p.subs, sub)
+		p.subsMu.Unlock()
+		p.active.Add(-1)
+	}()
+	return sub.run(ctx, start, fill)
 }
 
 // Subscribe subscribes to name over sess, the session this Peer serves
@@ -194,14 +175,7 @@ func (p *Peer) Subscribe(ctx context.Context, sess *session.Session, name wire.F
 	// SUBSCRIBE goes, so the stream can't arrive first.
 	var fill *Fill
 	if params.Fill != nil {
-		order := wire.GroupOrderAscending
-		switch {
-		case params.Fill.GroupOrder != 0:
-			order = params.Fill.GroupOrder
-		case params.GroupOrder != 0:
-			order = params.GroupOrder
-		}
-		fill = newFill(order)
+		fill = newFill(fillOrder(params.Fill, params))
 		if err := p.fills.Register(stream.ID(), fill); err != nil {
 			stream.Reset(wire.StreamErrInternalError)
 			return nil, err
@@ -253,9 +227,31 @@ func (p *Peer) Subscribe(ctx context.Context, sess *session.Session, name wire.F
 		return nil, err
 	}
 	accepted = true
-	upstream := newUpstream(p, stream, reply, cached, fill)
+	var maxUpdates uint64
+	if setup := sess.PeerSetup(); setup != nil {
+		maxUpdates = setup.MaxRequestUpdates
+	}
+	upstream := newUpstream(p, stream, params, reply, cached, fill, maxUpdates)
 	go upstream.run(ctx)
 	return upstream, nil
+}
+
+// MoveSubscriptions sends GOAWAY on every live subscription's request
+// stream (T§9.2), asking each subscriber to re-issue its SUBSCRIBE at uri
+// (empty: on this session). A subscription still open after timeout is
+// ended: its data, fill and request streams are reset with GOING_AWAY.
+// timeout 0 means no deadline. Each subscription is moved once; it doesn't
+// block.
+//
+// The shutdown drain doesn't use it: the control stream's GOAWAY moves the
+// whole session (T§6.6.1). It is for moving single requests, such as a
+// track whose publisher went away (Phase 11).
+func (p *Peer) MoveSubscriptions(uri string, timeout time.Duration) {
+	p.subsMu.Lock()
+	defer p.subsMu.Unlock()
+	for sub := range p.subs {
+		sub.requestGoaway(uri, timeout)
+	}
 }
 
 // assignAlias returns a new Track Alias. Each subscription gets its own,

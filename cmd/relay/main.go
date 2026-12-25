@@ -20,6 +20,7 @@ import (
 	"github.com/quic-go/webtransport-go"
 
 	"github.com/Boughtmanatee5/moqt-relay/internal/devcert"
+	"github.com/Boughtmanatee5/moqt-relay/internal/media"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/relay"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
@@ -55,11 +56,13 @@ func run() error {
 	// Defaults fit Cloud Run, which sends SIGKILL 10 s after SIGTERM.
 	drainTimeout := flag.Duration("drain-timeout", 6*time.Second, "on shutdown, how long clients get to move after GOAWAY (also the Timeout sent in it)")
 	hardCloseTimeout := flag.Duration("hard-close-timeout", 2*time.Second, "on shutdown, how long to wait for sessions and servers after the drain before giving up")
+	goawayURI := flag.String("goaway-uri", "", "New Session URI in the shutdown GOAWAY (empty: clients reconnect to the URI they used, e.g. through a load balancer)")
 	counter := flag.Bool("counter", false, "publish the synthetic track moqt-relay/counter (one group per second, ten objects each), for testing with cmd/moqcli")
+	mediaDir := flag.String("media", "", "directory of media prepared by cmd/prepmedia: loop it on the tracks bbb/video and bbb/audio (empty to disable)")
 	flag.Parse()
 
-	// The cache every session serves from. Nothing publishes into it yet
-	// except the synthetic counter (Phase 7 adds the media publisher).
+	// The cache every session serves from, filled by the publishers below
+	// (-counter, -media).
 	cache := track.NewCache()
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -77,6 +80,24 @@ func run() error {
 		go func() {
 			if err := counterTrack.Run(ctx); err != nil {
 				log.Printf("counter track: %v", err)
+			}
+		}()
+	}
+
+	if *mediaDir != "" {
+		loaded, err := media.Load(*mediaDir)
+		if err != nil {
+			return fmt.Errorf("loading media from %s: %w", *mediaDir, err)
+		}
+		publisher, err := media.NewPublisher(loaded, cache, media.PublisherConfig{})
+		if err != nil {
+			return fmt.Errorf("starting the media publisher: %w", err)
+		}
+		log.Printf("publishing %v, %v from %s (%d GOPs, loop %s)", publisher.Video().Name(), publisher.Audio().Name(),
+			*mediaDir, len(loaded.GOPs), loaded.Duration.Round(time.Millisecond))
+		go func() {
+			if err := publisher.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("media publisher: %v", err)
 			}
 		}()
 	}
@@ -234,7 +255,7 @@ func run() error {
 	// 1. Ask every session to move (T§6.6.1). New sessions are refused from here.
 	//    An empty URI means "reconnect to the same URL": on Cloud Run that
 	//    reaches another instance.
-	tracker.goawayAll("", *drainTimeout)
+	tracker.goawayAll(*goawayURI, *drainTimeout)
 
 	// 2. Clients leave, or each session's drainLoop closes it at the timeout.
 	drainCtx, drainDone := context.WithTimeout(context.Background(), *drainTimeout+drainGrace)
@@ -269,14 +290,14 @@ func run() error {
 	return nil
 }
 
-// waitTimeout waits for wg until ctx is done. It reports whether wg finished.
-// On timeout the waiting goroutine is left behind; the process is exiting.
 // newPeer returns one session's relay side: it serves SUBSCRIBEs from
 // cache and receives the peer's data.
 func newPeer(cache *track.Cache, transport moqtransport.Session) *relay.Peer {
 	return relay.NewPeer(cache, transport, relay.PeerConfig{Logf: log.Printf})
 }
 
+// waitTimeout waits for wg until ctx is done. It reports whether wg finished.
+// On timeout the waiting goroutine is left behind; the process is exiting.
 func waitTimeout(ctx context.Context, wg *sync.WaitGroup) bool {
 	done := make(chan struct{})
 	go func() {

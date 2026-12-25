@@ -193,6 +193,17 @@ func readySession(t *testing.T, cfg Config) *Session {
 
 // --- lifecycle (watcher) ---
 
+func TestSessionContext(t *testing.T) {
+	s := readySession(t, Config{})
+	require.NoError(t, s.Context().Err(), "live after SETUP")
+	s.CloseWithError(wire.ErrCodeProtocolViolation, "bye")
+	require.Error(t, s.Context().Err())
+	closeErr, ok := errors.AsType[*CloseError](context.Cause(s.Context()))
+	require.True(t, ok, "the cause says why: %v", context.Cause(s.Context()))
+	assert.Equal(t, wire.ErrCodeProtocolViolation, closeErr.Code)
+	assert.Equal(t, "bye", closeErr.Reason)
+}
+
 func TestCloseFallsBackToInternalError(t *testing.T) {
 	s, ft := newSession(t, Config{})
 	s.CloseWithError(1<<40, "huge") // blocks until the watcher has finished
@@ -694,6 +705,43 @@ func TestRequestStreamReadMessage(t *testing.T) {
 	requireCode(t, read(t, requestUpdateMsg(t, 3)), wire.ErrCodeInvalidRequestID) // wrong parity
 }
 
+// T§9.2: only a request's receiver may send GOAWAY on its stream.
+func TestRequestStreamGoawayRules(t *testing.T) {
+	t.Run("on the peer's request: PROTOCOL_VIOLATION", func(t *testing.T) {
+		var readErr error
+		s := handlerSession(t, func(_ context.Context, req *Request) error {
+			_, _, readErr = req.Stream.ReadMessage()
+			return nil
+		})
+		require.NoError(t, s.handleBidi(newBidi(append(subscribeMsg(0), goawayMsg(t, "", 0)...))))
+		requireCode(t, readErr, wire.ErrCodeProtocolViolation)
+	})
+
+	ourStream := func(s *Session, b []byte) *RequestStream {
+		bidi := newBidi(b)
+		return &RequestStream{session: s, stream: bidi, reader: bufio.NewReader(bidi), ours: true}
+	}
+	t.Run("on ours: returned once, a second is UNEXPECTED_MESSAGE", func(t *testing.T) {
+		s := readySession(t, Config{Role: RoleClient})
+		stream := ourStream(s, append(goawayMsg(t, "https://other.example/moq", 500), goawayMsg(t, "", 0)...))
+		typ, body, err := stream.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, wire.MsgGoaway, typ)
+		goaway, err := wire.DecodeGoaway(body)
+		require.NoError(t, err)
+		assert.Equal(t, "https://other.example/moq", goaway.NewSessionURI)
+		_, _, err = stream.ReadMessage()
+		requireCode(t, err, wire.ErrCodeUnexpectedMessage)
+	})
+	t.Run("a URI sent to a server: ROLE_VIOLATION", func(t *testing.T) {
+		s := readySession(t, Config{Role: RoleServer})
+		_, _, err := ourStream(s, goawayMsg(t, "https://other.example/moq", 0)).ReadMessage()
+		requireCode(t, err, wire.ErrCodeRoleViolation)
+		_, _, err = ourStream(s, goawayMsg(t, "", 0)).ReadMessage()
+		assert.NoError(t, err, "an empty URI is fine")
+	})
+}
+
 func TestHandleRequestGoingAwayBeforeHandler(t *testing.T) {
 	s := handlerSession(t, func(context.Context, *Request) error {
 		t.Error("the handler isn't called once our GOAWAY is out")
@@ -718,6 +766,17 @@ func TestOpenRequest(t *testing.T) {
 			assert.Equal(t, []uint64{0, 2, 1, 3}, ids, "clients use even IDs, servers odd ones, each once")
 		})
 	}
+}
+
+func TestNextRequestID(t *testing.T) {
+	_, cli, _, _ := readyPair(t, moqtest.QUICPair, false)
+	stream, err := cli.OpenRequest(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(0), stream.ID())
+	assert.Equal(t, uint64(2), stream.NextRequestID(), "a REQUEST_UPDATE consumes the next ID")
+	next, err := cli.OpenRequest(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(4), next.ID(), "the same counter as OpenRequest")
 }
 
 func TestOpenRequestWaitsForSetup(t *testing.T) {

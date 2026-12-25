@@ -43,6 +43,20 @@ type SenderConfig struct {
 // doesn't end it for that (T§3.3.1).
 var ErrFilterEnded = errors.New("relay: subscription filter ended")
 
+// ErrGoingAway is the cause a subscription's context is cancelled with when
+// a GOAWAY's timeout passes (T§9.2): its streams are then reset with
+// GOING_AWAY instead of CANCELLED.
+var ErrGoingAway = errors.New("relay: going away")
+
+// cancelCode is the reset code for streams stopped because ctx ended:
+// GOING_AWAY if it was cancelled with ErrGoingAway, otherwise CANCELLED.
+func cancelCode(ctx context.Context) wire.StreamErrorCode {
+	if errors.Is(context.Cause(ctx), ErrGoingAway) {
+		return wire.StreamErrGoingAway
+	}
+	return wire.StreamErrCancelled
+}
+
 // Sender forwards one subscription's objects from the cache to a peer:
 // subgroup-mode objects on one uni stream per (group, subgroup), and
 // datagram-mode objects as datagrams (T§2.2, T§11). Phase 6 creates one per
@@ -87,6 +101,10 @@ type Sender struct {
 	// timed out: their later objects are skipped, not sent on a new stream.
 	abandoned map[subgroupKey]bool
 	opened    uint64 // data streams opened, for PUBLISH_DONE
+	// position: every object before it has been handled (sent, dropped
+	// for a timeout, or skipped). It moves only after an object is done, so
+	// an object interrupted mid-write is still ahead of it (see Position).
+	position wire.Location
 
 	timersMu sync.Mutex
 	timers   map[*time.Timer]struct{} // pending subgroup delivery timeouts
@@ -118,6 +136,7 @@ func NewSender(transport moqtransport.Session, scheduler *Scheduler, cursor *tra
 		streams:   make(map[subgroupKey]*subgroupStream),
 		abandoned: make(map[subgroupKey]bool),
 		timers:    make(map[*time.Timer]struct{}),
+		position:  cursor.Position(),
 	}
 	sender.subscriberPriority.Store(uint32(cfg.SubscriberPriority))
 	sender.timeouts.Store(&cfg.Timeouts)
@@ -153,10 +172,17 @@ func (s *Sender) Stop() {
 // Stream Count (T§9.9). Call it after Run returns.
 func (s *Sender) StreamCount() uint64 { return s.opened }
 
+// Position returns where the Sender got to: the next object it would have
+// handled is the first at or after this Location. A replacement Sender
+// started there misses nothing (a filter change, T§9.5). Call it after Run
+// returns.
+func (s *Sender) Position() wire.Location { return s.position }
+
 // Run forwards objects until something stops it:
 //   - End of Track was sent and every stream got a FIN: it returns nil.
 //   - ctx was cancelled (the subscription ended): open streams are reset
-//     with CANCELLED and it returns ctx's error.
+//     with CANCELLED (GOING_AWAY if cancelled with ErrGoingAway) and it
+//     returns ctx's error.
 //   - the cursor fell behind the cache (track.ErrTooFarBehind): open
 //     streams are reset with TOO_FAR_BEHIND and it returns that error.
 //   - the track is malformed (track.ErrMalformedTrack): open streams are
@@ -174,11 +200,12 @@ func (s *Sender) Run(ctx context.Context) error {
 		if s.end != nil && s.end.Less(obj.Location) {
 			// The rest of any open subgroup is outside the subscription.
 			s.finishStreams(func(subgroupKey) bool { return true }, obj)
-			return ErrFilterEnded
+			return ErrFilterEnded // position stays before obj: it wasn't sent
 		}
 		if err := s.forward(ctx, obj); err != nil {
-			return s.exit(ctx, err)
+			return s.exit(ctx, err) // obj may not have been sent: position stays before it
 		}
+		s.position = afterSpan(obj.Location)
 		if obj.Status == track.StatusEndOfTrack {
 			s.finishStreams(func(subgroupKey) bool { return true }, obj)
 			return nil
@@ -200,7 +227,7 @@ func (s *Sender) exit(ctx context.Context, err error) error {
 	case errors.Is(err, track.ErrMalformedTrack):
 		s.resetStreams(wire.StreamErrMalformedTrack)
 	case ctx.Err() != nil:
-		s.resetStreams(wire.StreamErrCancelled)
+		s.resetStreams(cancelCode(ctx))
 		return ctx.Err()
 	default:
 		s.resetStreams(wire.StreamErrInternalError)

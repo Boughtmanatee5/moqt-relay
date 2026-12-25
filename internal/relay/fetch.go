@@ -34,7 +34,7 @@ type fetchSender struct {
 // Run writes the range from a snapshot of the cache, then FIN. It returns:
 //   - nil when the stream is complete;
 //   - ctx's error when the request ended first (the stream is reset with
-//     CANCELLED);
+//     CANCELLED, or GOING_AWAY if ctx was cancelled with ErrGoingAway);
 //   - errFetchStopped when the subscriber stopped the stream (reset with
 //     CANCELLED, T§11.3.2);
 //   - track.ErrMalformedTrack for a malformed track: the stream is opened
@@ -73,7 +73,7 @@ func (f *fetchSender) Run(ctx context.Context) error {
 		case f.transport.Context().Err() != nil:
 			return err // the session is closing; its streams go with it
 		case ctx.Err() != nil:
-			stream.Reset(uint32(wire.StreamErrCancelled))
+			stream.Reset(uint32(cancelCode(ctx)))
 			return ctx.Err()
 		}
 		stream.Reset(uint32(wire.StreamErrCancelled)) // answering STOP_SENDING

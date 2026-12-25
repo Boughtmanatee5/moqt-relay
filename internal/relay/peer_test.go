@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport"
 	"github.com/Boughtmanatee5/moqt-relay/internal/moqtransport/moqtest"
 	"github.com/Boughtmanatee5/moqt-relay/internal/session"
 	"github.com/Boughtmanatee5/moqt-relay/internal/track"
@@ -48,11 +49,17 @@ func (l *logRecorder) snapshot() []string {
 
 func newPeerPair(t *testing.T, pair moqtest.PairFunc, webTransport bool) *peerPair {
 	t.Helper()
+	return newPeerPairConfig(t, pair, webTransport, PeerConfig{})
+}
+
+// newPeerPairConfig is newPeerPair with the subscriber's PeerConfig.
+func newPeerPairConfig(t *testing.T, pair moqtest.PairFunc, webTransport bool, clientConfig PeerConfig) *peerPair {
+	t.Helper()
 	srvT, cliT := pair(t)
 	logs := &logRecorder{}
 	pp := &peerPair{cache: track.NewCache(), logs: logs}
 	pp.relay = NewPeer(pp.cache, srvT, PeerConfig{Logf: logs.logf})
-	pp.client = NewPeer(track.NewCache(), cliT, PeerConfig{})
+	pp.client = NewPeer(track.NewCache(), cliT, clientConfig)
 	ctx, cancel := context.WithCancel(t.Context())
 	pp.cancel = cancel
 	srv := session.New(ctx, srvT, session.Config{Role: session.RoleServer, WebTransport: webTransport}, pp.relay)
@@ -253,21 +260,6 @@ func TestSubscribeCancelled(t *testing.T) {
 	}
 }
 
-// REQUEST_UPDATE isn't supported yet: REQUEST_ERROR, then PUBLISH_DONE
-// UPDATE_FAILED (T§9.5.1).
-func TestSubscribeUpdateFails(t *testing.T) {
-	pp := newPeerPair(t, moqtest.QUICPair, false)
-	pp.addTrack(t, nil)
-	upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
-	require.NoError(t, err)
-
-	update := &wire.RequestUpdate{RequestID: 2, Params: wire.SubscriptionParams{SubscriberPriority: 1, HasSubscriberPriority: true}}
-	require.NoError(t, upstream.stream.Send(update))
-	done, err := waitDone(t, upstream)
-	require.NoError(t, err)
-	assert.Equal(t, wire.DoneUpdateFailed, done.Status)
-}
-
 func TestSubscribeAliasesAndLogs(t *testing.T) {
 	pp := newPeerPair(t, moqtest.QUICPair, false)
 	pp.addTrack(t, nil)
@@ -419,4 +411,227 @@ func TestSubscribeFillOptions(t *testing.T) {
 			Fill: &wire.SubscriptionParams{RangeFilters: []wire.RangeFilter{{Type: wire.ParamObjectIDFilter, Value: []byte{0x00}}}}})
 		requireRejected(t, err, wire.ReqErrInvalidFilter)
 	})
+}
+
+// --- REQUEST_UPDATE ---
+
+func update(t *testing.T, upstream *Upstream, params wire.SubscriptionParams) *UpdateResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, err := upstream.Update(ctx, params)
+	require.NoError(t, err)
+	return result
+}
+
+// Pausing resets the open stream with CANCELLED and sends nothing; resuming
+// starts again at Next Object (what was published while paused isn't owed).
+func TestUpdatePauseResume(t *testing.T) {
+	for _, tr := range moqtest.Transports {
+		t.Run(tr.Name, func(t *testing.T) {
+			events := &eventLog{}
+			pp := newPeerPairConfig(t, tr.Pair, tr.WebTransport, PeerConfig{Receiver: ReceiverConfig{Events: events.record}})
+			source := pp.addTrack(t, nil)
+			upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+			require.NoError(t, err)
+			appendObjects(t, source, object(0, 0, 0))
+			waitObject(t, upstream, loc(0, 0))
+
+			result := update(t, upstream, wire.SubscriptionParams{Paused: true, HasPaused: true})
+			assert.Equal(t, loc(0, 0), result.OK.LargestObject, "REQUEST_OK carries LARGEST_OBJECT")
+			require.Eventually(t, func() bool { return len(events.ofKind(StreamEnded)) == 1 }, 5*time.Second, time.Millisecond)
+			ended := events.ofKind(StreamEnded)[0]
+			assert.Equal(t, EndReset, ended.End, "a paused subscription's open stream is reset (T§11.3.2)")
+			assert.Equal(t, uint64(wire.StreamErrCancelled), ended.Code)
+
+			appendObjects(t, source, object(0, 1, 0), object(0, 2, 0)) // while paused
+			time.Sleep(50 * time.Millisecond)
+			update(t, upstream, wire.SubscriptionParams{Paused: false, HasPaused: true})
+			appendObjects(t, source, object(0, 3, 0))
+			waitObject(t, upstream, loc(0, 3))
+			for _, missed := range []wire.Location{loc(0, 1), loc(0, 2)} {
+				_, state := upstream.Track().Lookup(missed)
+				assert.Equal(t, track.StateUnknown, state, "%v was published while paused", missed)
+			}
+
+			appendObjects(t, source, status(0, 4, 0, track.StatusEndOfTrack))
+			done, err := waitDone(t, upstream)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(2), done.StreamCount, "a stream before the pause and one after")
+		})
+	}
+}
+
+// A fill asked for by an update carries the update's own Request ID
+// (T§3.4), so the subscriber's routing finds it.
+func TestUpdateFill(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	source := pp.addTrack(t, nil)
+	appendObjects(t, source, object(4, 0, 0), object(4, 1, 0))
+	upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err)
+	result := update(t, upstream, wire.SubscriptionParams{
+		Fill: &wire.SubscriptionParams{LocationFilter: wire.LocationFilter{Type: wire.FilterRelativeStart, StartGroup: 1}, HasLocationFilter: true}})
+	assert.NotEqual(t, upstream.RequestID(), result.RequestID, "an update takes its own Request ID")
+	require.NotNil(t, result.Fill)
+	entries, err := collectFill(t, result.Fill)
+	assert.ErrorIs(t, err, io.EOF)
+	assert.Equal(t, []wire.Location{loc(4, 0), loc(4, 1)}, fillLocations(entries))
+
+	appendObjects(t, source, status(4, 2, 0, track.StatusEndOfTrack))
+	done, err := waitDone(t, upstream)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), done.StreamCount, "the subscription's stream and the update's fill")
+}
+
+// Replies come back in order, one per update; NEW_GROUP_REQUEST and the
+// other parameters we don't act on still get REQUEST_OK.
+func TestUpdateRepliesInOrder(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	pp.addTrack(t, nil)
+	upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err)
+
+	updates := []wire.SubscriptionParams{
+		{SubscriberPriority: 3, HasSubscriberPriority: true},
+		{NewGroupRequest: 1, HasNewGroupRequest: true},
+		{ObjectDeliveryTimeout: 500, HasObjectDeliveryTimeout: true},
+		{AuthTokens: [][]byte{{0x03}}},
+	}
+	results := make(chan *UpdateResult, len(updates))
+	var wait sync.WaitGroup
+	for _, params := range updates {
+		wait.Go(func() { results <- update(t, upstream, params) })
+	}
+	wait.Wait()
+	close(results)
+	var ids []uint64
+	for result := range results {
+		ids = append(ids, result.RequestID)
+	}
+	assert.Len(t, ids, len(updates), "one REQUEST_OK each")
+	assert.Equal(t, 1, pp.relay.ActiveSubscriptions(), "updates don't end the subscription")
+}
+
+// With MAX_REQUEST_UPDATES updates outstanding, Update waits (T§9.1.7).
+func TestUpdateRespectsMaxRequestUpdates(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	pp.addTrack(t, nil)
+	upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err)
+	upstream.credits = make(chan struct{}, 1) // as if the relay advertised 1
+	upstream.credits <- struct{}{}            // and one update were outstanding
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = upstream.Update(ctx, wire.SubscriptionParams{SubscriberPriority: 1, HasSubscriberPriority: true})
+	assert.ErrorIs(t, err, context.DeadlineExceeded, "no credit: it waits")
+
+	<-upstream.credits // the outstanding update's reply arrives
+	update(t, upstream, wire.SubscriptionParams{SubscriberPriority: 1, HasSubscriberPriority: true})
+	assert.Empty(t, upstream.credits, "its own credit came back with its reply")
+}
+
+// A refused update ends the subscription: REQUEST_ERROR, then PUBLISH_DONE
+// UPDATE_FAILED (T§9.5.1).
+func TestUpdateFailureEndsSubscription(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	pp.addTrack(t, nil)
+	upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err)
+
+	_, err = upstream.Update(t.Context(), wire.SubscriptionParams{
+		RangeFilters: []wire.RangeFilter{{Type: wire.ParamSubgroupFilter, Value: []byte{0x00}}}})
+	requireRejected(t, err, wire.ReqErrInvalidFilter)
+	done, err := waitDone(t, upstream)
+	require.NoError(t, err)
+	assert.Equal(t, wire.DoneUpdateFailed, done.Status)
+
+	_, err = upstream.Update(t.Context(), wire.SubscriptionParams{SubscriberPriority: 1, HasSubscriberPriority: true})
+	assert.ErrorIs(t, err, errSubscriptionEnded, "no updates after the end")
+}
+
+// --- GOAWAY on subscriptions ---
+
+func waitGoaway(t *testing.T, upstream *Upstream) *wire.Goaway {
+	t.Helper()
+	select {
+	case <-upstream.GoawayReceived():
+		return upstream.Goaway()
+	case <-time.After(5 * time.Second):
+		t.Fatal("no GOAWAY on the subscription")
+		return nil
+	}
+}
+
+// A subscription that doesn't move in time is reset with GOING_AWAY (T§9.2).
+func TestMoveSubscriptionsTimeout(t *testing.T) {
+	for _, tr := range moqtest.Transports {
+		t.Run(tr.Name, func(t *testing.T) {
+			events := &eventLog{}
+			pp := newPeerPairConfig(t, tr.Pair, tr.WebTransport, PeerConfig{Receiver: ReceiverConfig{Events: events.record}})
+			source := pp.addTrack(t, nil)
+			upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+			require.NoError(t, err)
+			appendObjects(t, source, object(0, 0, 0))
+			waitObject(t, upstream, loc(0, 0))
+
+			pp.relay.MoveSubscriptions("https://other.example/moq", 200*time.Millisecond)
+			goaway := waitGoaway(t, upstream)
+			assert.Equal(t, "https://other.example/moq", goaway.NewSessionURI)
+			assert.Equal(t, uint64(200), goaway.Timeout)
+			appendObjects(t, source, object(0, 1, 0))
+			waitObject(t, upstream, loc(0, 1)) // still delivering until the timeout
+
+			_, err = waitDone(t, upstream)
+			code, _, ok := moqtransport.StreamErrorCode(err)
+			require.True(t, ok, "the request stream was reset: %v", err)
+			assert.Equal(t, uint64(wire.StreamErrGoingAway), code)
+			require.Eventually(t, func() bool { return len(events.ofKind(StreamEnded)) == 1 }, 5*time.Second, time.Millisecond)
+			ended := events.ofKind(StreamEnded)[0]
+			assert.Equal(t, EndReset, ended.End)
+			assert.Equal(t, uint64(wire.StreamErrGoingAway), ended.Code, "and its data stream")
+			require.Eventually(t, func() bool { return pp.relay.ActiveSubscriptions() == 0 }, 5*time.Second, time.Millisecond)
+		})
+	}
+}
+
+// The subscriber re-issues the SUBSCRIBE on the same session, then cancels
+// the old one: make-before-break.
+func TestMoveSubscriptionsResubscribe(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	source := pp.addTrack(t, nil)
+	old, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err)
+	pp.relay.MoveSubscriptions("", time.Hour)
+	assert.Empty(t, waitGoaway(t, old).NewSessionURI)
+
+	moved, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err, "a re-issued SUBSCRIBE on the same session is served")
+	old.Cancel()
+	_, err = waitDone(t, old)
+	assert.Error(t, err)
+	appendObjects(t, source, object(0, 0, 0))
+	waitObject(t, moved, loc(0, 0))
+	require.Eventually(t, func() bool { return pp.relay.ActiveSubscriptions() == 1 }, 5*time.Second, time.Millisecond)
+}
+
+// Timeout 0 means no deadline, and a subscription is moved only once (a
+// second GOAWAY on a stream would close the session, T§9.2).
+func TestMoveSubscriptionsNoDeadline(t *testing.T) {
+	pp := newPeerPair(t, moqtest.QUICPair, false)
+	pp.addTrack(t, nil)
+	upstream, err := pp.subscribe(t, wire.SubscriptionParams{})
+	require.NoError(t, err)
+	pp.relay.MoveSubscriptions("", 0)
+	assert.Zero(t, waitGoaway(t, upstream).Timeout)
+	pp.relay.MoveSubscriptions("", 0)
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-upstream.Done():
+		t.Fatal("the subscription ended")
+	default:
+	}
+	assert.NoError(t, pp.clientSn.Context().Err(), "no second GOAWAY: the session is still up")
+	assert.Equal(t, 1, pp.relay.ActiveSubscriptions())
 }

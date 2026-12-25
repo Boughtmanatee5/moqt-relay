@@ -24,12 +24,21 @@ type RequestStream struct {
 	stream  moqtransport.Stream
 	reader  *bufio.Reader // the stream's only reader
 	id      uint64
+	ours    bool // our request (OpenRequest), not the peer's
+	// sawGoaway: a GOAWAY arrived on the stream (only one may, T§9.2).
+	// Only ReadMessage's goroutine uses it.
+	sawGoaway bool
 
 	sendMu sync.Mutex
 }
 
 // ID returns the request's Request ID.
 func (r *RequestStream) ID() uint64 { return r.id }
+
+// NextRequestID allocates a new Request ID of ours for a REQUEST_UPDATE on
+// this stream: each update consumes one (T§6.4.2.1). Only for our own
+// requests (Session.OpenRequest).
+func (r *RequestStream) NextRequestID() uint64 { return r.session.allocateRequestID() }
 
 // Send writes one message, within the peer's MAX_CONTROL_MESSAGE_SIZE.
 // Request streams are only used after SETUP, so it is known.
@@ -44,10 +53,20 @@ func (r *RequestStream) Send(m wire.Message) error {
 // *wire.ProtocolError for a malformed message, or the stream's error (a
 // reset, the session closing). A REQUEST_UPDATE's Request ID is checked
 // like any new request's (INVALID_REQUEST_ID, T§6.4.2.1).
+//
+// GOAWAY follows T§9.2's request-stream rules: on a stream for the peer's
+// request it is PROTOCOL_VIOLATION (only a request's receiver may send it);
+// on ours, a second one is UNEXPECTED_MESSAGE and a New Session URI sent to
+// a server is ROLE_VIOLATION. A valid one is returned like any message.
 func (r *RequestStream) ReadMessage() (typ uint64, body []byte, err error) {
 	typ, body, err = wire.ReadMessage(r.reader, r.session.cfg.MaxControlMessageSize)
 	if err != nil {
 		return 0, nil, err
+	}
+	if typ == wire.MsgGoaway {
+		if err := r.checkGoaway(body); err != nil {
+			return 0, nil, err
+		}
 	}
 	if typ == wire.MsgRequestUpdate {
 		id, err := wire.RequestID(body)
@@ -59,6 +78,25 @@ func (r *RequestStream) ReadMessage() (typ uint64, body []byte, err error) {
 		}
 	}
 	return typ, body, nil
+}
+
+// checkGoaway applies T§9.2's rules to a GOAWAY on this request stream.
+func (r *RequestStream) checkGoaway(body []byte) error {
+	if !r.ours {
+		return &wire.ProtocolError{Code: wire.ErrCodeProtocolViolation, Reason: "GOAWAY from the sender of a request"}
+	}
+	if r.sawGoaway {
+		return &wire.ProtocolError{Code: wire.ErrCodeUnexpectedMessage, Reason: "second GOAWAY on a request stream"}
+	}
+	r.sawGoaway = true
+	goaway, err := wire.DecodeGoaway(body)
+	if err != nil {
+		return err
+	}
+	if goaway.NewSessionURI != "" && r.session.cfg.Role == RoleServer {
+		return &wire.ProtocolError{Code: wire.ErrCodeRoleViolation, Reason: "GOAWAY with a New Session URI sent to a server"}
+	}
+	return nil
 }
 
 // Reject answers the request with REQUEST_ERROR and FIN (T§6.4.2.3), with

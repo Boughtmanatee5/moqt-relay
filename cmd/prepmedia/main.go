@@ -13,6 +13,8 @@ import (
 
 	"github.com/Eyevinn/mp4ff/aac"
 	"github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/Boughtmanatee5/moqt-relay/internal/media"
 )
 
 const (
@@ -21,31 +23,6 @@ const (
 	mp4ffVideoType = "vide"
 	mp4ffAudioType = "soun"
 )
-
-type VideoMeta struct {
-	Codec         string `json:"codec"`
-	Width         uint16 `json:"width"`
-	Height        uint16 `json:"height"`
-	Timescale     uint32 `json:"timescale"`
-	FrameDurTicks uint32 `json:"frameDurTicks"` // fps = timescale / frameDurTicks (12288/512 = 24)
-	GOPFrames     uint32 `json:"gopFrames"`
-	GOPDurationUs uint64 `json:"gopDurationUs"`
-	SampleCount   uint32 `json:"sampleCount"`
-}
-
-type AudioMeta struct {
-	Codec           string `json:"codec"`
-	SampleRate      int    `json:"sampleRate"`
-	Channels        int    `json:"channels"`
-	SamplesPerFrame int    `json:"samplesPerFrame"` // 1024
-	SampleCount     uint32 `json:"sampleCount"`
-}
-
-type Manifest struct {
-	DurationUs uint64    `json:"durationUs"`
-	Video      VideoMeta `json:"video"`
-	Audio      AudioMeta `json:"audio"`
-}
 
 func main() {
 	err := innerMain()
@@ -71,12 +48,12 @@ func innerMain() error {
 	}
 	outputDir := args[0]
 
-	media, openMediaErr := os.Open(input)
+	source, openMediaErr := os.Open(input)
 	if openMediaErr != nil {
 		return fmt.Errorf("Failed opening file at input %s: %w", input, openMediaErr)
 	}
 
-	mp4f, decodeErr := mp4.DecodeFile(media, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	mp4f, decodeErr := mp4.DecodeFile(source, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
 	if decodeErr != nil {
 		return fmt.Errorf("error decoding media %w", decodeErr)
 	}
@@ -119,14 +96,14 @@ func innerMain() error {
 	}
 
 	videoTimescale := video.Mdia.Mdhd.Timescale
-	videoMeta := VideoMeta{
+	videoMeta := media.VideoMeta{
 		Timescale:     videoTimescale,
 		FrameDurTicks: frameDurTicks,
 		GOPFrames:     gopFrames,
 		GOPDurationUs: uint64(gopFrames) * uint64(frameDurTicks) * 1_000_000 / uint64(videoTimescale),
 		SampleCount:   video.GetNrSamples(),
 	}
-	audioMeta := AudioMeta{}
+	audioMeta := media.AudioMeta{}
 
 	smplDesc := video.Mdia.Minf.Stbl.Stsd
 	if smplDesc.AvcX == nil || smplDesc.AvcX.AvcC == nil {
@@ -149,7 +126,7 @@ func innerMain() error {
 		return fmt.Errorf("failed encoding avcc %w", encodeErr)
 	}
 	//write video
-	if writeAvccErr := os.WriteFile(filepath.Join(outputDir, "video.avcc"), avcc.Bytes(), filePermReadWriteOwner); writeAvccErr != nil {
+	if writeAvccErr := os.WriteFile(filepath.Join(outputDir, media.VideoConfigFile), avcc.Bytes(), filePermReadWriteOwner); writeAvccErr != nil {
 		return fmt.Errorf("failed writing video.avcc %w", writeAvccErr)
 	}
 
@@ -194,19 +171,20 @@ func innerMain() error {
 			audioStts.SampleTimeDelta[0], audioMeta.SamplesPerFrame)
 	}
 
-	if writeAscErr := os.WriteFile(filepath.Join(outputDir, "audio.asc"), ascBytes, filePermReadWriteOwner); writeAscErr != nil {
+	if writeAscErr := os.WriteFile(filepath.Join(outputDir, media.AudioConfigFile), ascBytes, filePermReadWriteOwner); writeAscErr != nil {
 		return fmt.Errorf("failed writing audio.asc %w", writeAscErr)
 	}
 
-	videoFile, createVideFileErr := os.Create(filepath.Join(outputDir, "video.samples"))
+	videoFile, createVideFileErr := os.Create(filepath.Join(outputDir, media.VideoSamplesFile))
 	if createVideFileErr != nil {
 		return fmt.Errorf("failed creating video.samples file %w", createVideFileErr)
 	}
 
+	var record []byte // reused for each sample's record
 	videoShift := editShift(video)
 	videoWriter := bufio.NewWriter(videoFile)
 
-	writeVideoErr := sampleIterator(media, video, videoShift, func(nr uint32, ptsTicks int64, isSync bool, data []byte) error {
+	writeVideoErr := sampleIterator(source, video, videoShift, func(nr uint32, ptsTicks int64, isSync bool, data []byte) error {
 		if ptsTicks < 0 {
 			return fmt.Errorf("video sample %d has negative pts", nr)
 		}
@@ -215,16 +193,8 @@ func innerMain() error {
 			return fmt.Errorf("invalid video sample %d: %w", nr, invalidAVCCErr)
 		}
 
-		var header [13]byte
-		binary.BigEndian.PutUint64(header[0:8], ticksToUs(ptsTicks, videoTimescale))
-		if isSync {
-			header[8] = 1
-		}
-		binary.BigEndian.PutUint32(header[9:13], uint32(len(data)))
-		if _, writeHeaderErr := videoWriter.Write(header[:]); writeHeaderErr != nil {
-			return fmt.Errorf("failed writing header %w", writeHeaderErr)
-		}
-		_, writeErr := videoWriter.Write(data)
+		record = media.AppendVideoRecord(record[:0], ticksToUs(ptsTicks, videoTimescale), isSync, data)
+		_, writeErr := videoWriter.Write(record)
 		return writeErr
 	})
 	if writeVideoErr != nil {
@@ -237,7 +207,7 @@ func innerMain() error {
 		return fmt.Errorf("failed closing video file %w", videoCloseErr)
 	}
 
-	audioFile, createAudioSampleErr := os.Create(filepath.Join(outputDir, "audio.samples"))
+	audioFile, createAudioSampleErr := os.Create(filepath.Join(outputDir, media.AudioSamplesFile))
 	if createAudioSampleErr != nil {
 		return fmt.Errorf("failed creating audio.samples %w", createAudioSampleErr)
 	}
@@ -245,7 +215,7 @@ func innerMain() error {
 
 	audioShift := editShift(audio)
 
-	writeAudioErr := sampleIterator(media, audio, audioShift, func(nr uint32, ptsTicks int64, isSync bool, data []byte) error {
+	writeAudioErr := sampleIterator(source, audio, audioShift, func(nr uint32, ptsTicks int64, isSync bool, data []byte) error {
 		if ptsTicks < 0 {
 			// ignore priming frames
 			return nil
@@ -253,13 +223,8 @@ func innerMain() error {
 
 		audioMeta.SampleCount++
 
-		var header [12]byte
-		binary.BigEndian.PutUint64(header[0:8], ticksToUs(ptsTicks, audioTimeScale))
-		binary.BigEndian.PutUint32(header[8:12], uint32(len(data)))
-		if _, writeHeaderErr := audioWriter.Write(header[:]); writeHeaderErr != nil {
-			return fmt.Errorf("failed writing audio header %w", writeHeaderErr)
-		}
-		_, writeErr := audioWriter.Write(data)
+		record = media.AppendAudioRecord(record[:0], ticksToUs(ptsTicks, audioTimeScale), data)
+		_, writeErr := audioWriter.Write(record)
 		return writeErr
 	})
 	if writeAudioErr != nil {
@@ -272,7 +237,7 @@ func innerMain() error {
 		return fmt.Errorf("failed closing audio file %w", closeAudioFileErr)
 	}
 
-	manifest := Manifest{
+	manifest := media.Manifest{
 		DurationUs: uint64(videoMeta.SampleCount) * uint64(videoMeta.FrameDurTicks) * 1_000_000 / uint64(videoTimescale),
 		Video:      videoMeta,
 		Audio:      audioMeta,
@@ -281,7 +246,7 @@ func innerMain() error {
 	if marshalErr != nil {
 		return fmt.Errorf("failed marshalling manifest %w", marshalErr)
 	}
-	if writeManifestErr := os.WriteFile(filepath.Join(outputDir, "manifest.json"), manifestJSON, filePermReadWriteOwner); writeManifestErr != nil {
+	if writeManifestErr := os.WriteFile(filepath.Join(outputDir, media.ManifestFile), manifestJSON, filePermReadWriteOwner); writeManifestErr != nil {
 		return fmt.Errorf("failed writing manifest.json %w", writeManifestErr)
 	}
 

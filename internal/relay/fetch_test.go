@@ -197,6 +197,23 @@ func TestFetchSenderStops(t *testing.T) {
 		assert.Equal(t, []uint32{uint32(wire.StreamErrCancelled)}, resets)
 	})
 
+	t.Run("going away", func(t *testing.T) {
+		cached := newTrack(t, track.Config{})
+		appendObjects(t, cached, object(0, 0, 0))
+		scheduler := NewScheduler(SchedulerConfig{YieldAfter: time.Hour})
+		release := holdSlot(t, scheduler, &writeLog{})
+		defer release()
+		transport := newFakeTransport(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- newFetchSender(transport, cached, scheduler, loc(0, 0), loc(0, 0)).Run(ctx) }()
+		waitQueued(t, scheduler, 1)
+		cancel(ErrGoingAway)
+		waitRun(t, done)
+		_, _, resets := transport.openedStreams()[0].state()
+		assert.Equal(t, []uint32{uint32(wire.StreamErrGoingAway)}, resets)
+	})
+
 	t.Run("stopped by the subscriber", func(t *testing.T) {
 		cached := newTrack(t, track.Config{})
 		appendObjects(t, cached, object(0, 0, 0))

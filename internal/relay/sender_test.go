@@ -577,6 +577,40 @@ func TestSenderCancelledWhileWaiting(t *testing.T) {
 	assert.Equal(t, []uint32{uint32(wire.StreamErrCancelled)}, resets)
 }
 
+func TestSenderPosition(t *testing.T) {
+	tr := newTrack(t, track.Config{})
+	transport := newFakeTransport(t)
+	sender, done, cancel := startSender(t, transport, tr, loc(0, 0))
+	appendObjects(t, tr, object(0, 0, 0), object(0, 1, 0))
+	waitWritten(t, waitStreams(t, transport, 1)[0], 2)
+	cancel()
+	waitRun(t, done)
+	assert.Equal(t, loc(0, 2), sender.Position(), "after the last object handled")
+
+	// At a filter's end, the object past it wasn't sent: it is the position.
+	end := loc(0, 0)
+	bounded := NewSender(transport, NewScheduler(SchedulerConfig{}), tr.Cursor(loc(0, 0)), SenderConfig{TrackAlias: testAlias, End: &end})
+	assert.ErrorIs(t, bounded.Run(t.Context()), ErrFilterEnded)
+	assert.Equal(t, loc(0, 1), bounded.Position())
+}
+
+// A subscription moved away (T§9.2) resets its streams with GOING_AWAY.
+func TestSenderResetsWithGoingAway(t *testing.T) {
+	tr := newTrack(t, track.Config{})
+	transport := newFakeTransport(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	sender := NewSender(transport, NewScheduler(SchedulerConfig{}), tr.Cursor(loc(0, 0)), SenderConfig{TrackAlias: testAlias})
+	done := make(chan error, 1)
+	go func() { done <- sender.Run(ctx) }()
+	appendObjects(t, tr, object(0, 0, 0))
+	stream := waitStreams(t, transport, 1)[0]
+	waitWritten(t, stream, 1)
+	cancel(ErrGoingAway)
+	waitRun(t, done)
+	_, _, resets := stream.state()
+	assert.Equal(t, []uint32{uint32(wire.StreamErrGoingAway)}, resets)
+}
+
 // --- delivery timeouts ---
 
 // timedSender is a Sender whose track, scheduler and timeouts share a fake clock.
